@@ -60,6 +60,7 @@ class Field(Strict):
     section_index: int = 0
     label: str = ""
     label_source: LabelSource = "none"
+    autocomplete: str = ""
     kind: Kind = "unknown"
     options: list[str] = []
     required: bool = False
