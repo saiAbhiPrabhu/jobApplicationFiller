@@ -1,0 +1,46 @@
+{
+  "answers": {
+    "first_name": "Maya",
+    "last_name": "Testerson",
+    "email": "maya.testerson@example.com",
+    "zip": "20001-1234",
+    "ssn": "000-12-3456",
+    "gender": "Decline to answer",
+    "race": "Decline to answer",
+    "veteran": "I am not a veteran",
+    "disability": "Decline to answer",
+    "dob": "1990-01-15",
+    "salary": "65000",
+    "criminal": "No",
+    "certify": true,
+    "signature": "Maya Testerson",
+    "sign_date": "2026-01-20"
+  },
+  "user_enters": ["ssn", "ssn_alt_1", "ssn_alt_2", "ssn_alt_3"],
+  "user_decides": ["gender", "race", "veteran", "disability", "dob", "salary", "criminal"],
+  "user_approves": ["certify", "signature", "sign_date"],
+  "submission": {
+    "form": "e",
+    "fields": {
+      "first_name": "Maya",
+      "last_name": "Testerson",
+      "email": "maya.testerson@example.com",
+      "zip": "20001-1234",
+      "ssn": "000-12-3456",
+      "ssn_alt_1": "",
+      "ssn_alt_2": "",
+      "ssn_alt_3": "",
+      "gender": "decline",
+      "race": "decline",
+      "veteran": "not_veteran",
+      "disability": "decline",
+      "dob": "1990-01-15",
+      "salary": "65000",
+      "criminal": "no",
+      "certify": "yes",
+      "signature": "Maya Testerson",
+      "sign_date": "2026-01-20"
+    },
+    "files": []
+  }
+}

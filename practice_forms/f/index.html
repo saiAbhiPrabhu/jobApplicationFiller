@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply: Field Technician at Example Corp</title>
+<style>body{font:16px sans-serif;max-width:40rem;margin:2rem auto}label{display:block;margin-top:1rem}.err{color:#b00020}</style></head>
+<body>
+<main>
+<h1>Field Technician at Example Corp</h1>
+<div id="signin" hidden>
+  <h2 tabindex="-1">Your session has expired, please sign in</h2>
+  <label for="si_email">Email</label><input id="si_email" type="email">
+  <label for="si_pw">Password</label><input id="si_pw" type="password">
+  <p><button type="button" id="signin_btn">Sign in</button></p>
+</div>
+<div id="app">
+<p id="progress" aria-live="polite"></p>
+<form id="f" novalidate>
+  <section>
+    <h2 tabindex="-1">Contact</h2>
+    <label for="first_name">First name</label><input id="first_name" name="first_name" required>
+    <label for="last_name">Last name</label><input id="last_name" name="last_name" required>
+    <label for="email">Email</label><input id="email" name="email" type="email" required>
+    <label for="nickname">Preferred name</label><input id="nickname" name="nickname" required>
+    <span id="saving" role="status"></span>
+  </section>
+  <section hidden>
+    <h2 tabindex="-1">Details</h2>
+    <label for="phone">Phone</label><input id="phone" name="phone" type="tel" required>
+    <label for="employer">Current employer</label><input id="employer" name="employer" required>
+  </section>
+  <section hidden>
+    <h2 tabindex="-1">Documents</h2>
+    <label for="resume">Resume</label><input id="resume" type="file">
+    <p id="upload_status" role="status"></p>
+    <label for="availability">Availability</label><input id="availability" name="availability" required>
+  </section>
+  <section hidden>
+    <h2 tabindex="-1">Questions</h2>
+    <label for="why">Why do you want this job?</label><textarea id="why" name="why" required></textarea>
+  </section>
+  <p><button type="button" id="back" hidden>Back</button> <button type="button" id="next">Next</button></p>
+</form>
+<div id="confirm" tabindex="-1" hidden>
+  <h2>Application received</h2>
+  <p>Confirmation number: <span id="number"></span></p>
+</div>
+<p id="status" role="alert" class="err"></p>
+</div>
+</main>
+<script>
+const fault = new URLSearchParams(location.search).get('fault');
+let q = fault ? '?fault=' + encodeURIComponent(fault) : '';
+const $ = id => document.getElementById(id);
+const f = $('f'), steps = [...f.querySelectorAll('section')];
+const next = $('next'), back = $('back'), status = $('status');
+const N = steps.length;
+let cur = 0, resume = '', signedIn = false;
+
+const labelOf = el => f.querySelector(`label[for="${el.id}"]`).textContent;
+function setError(el, msg) {
+  let e = $(el.id + '_error');
+  if (!msg) { if (e) e.remove(); el.removeAttribute('aria-invalid'); el.removeAttribute('aria-describedby'); return; }
+  if (!e) { e = document.createElement('p'); e.id = el.id + '_error'; e.className = 'err'; el.after(e); }
+  e.textContent = msg;
+  el.setAttribute('aria-invalid', 'true');
+  el.setAttribute('aria-describedby', e.id);
+}
+function valid(step) {
+  let first = null;
+  for (const el of step.querySelectorAll('[required]')) {
+    const bad = !el.value.trim();
+    setError(el, bad ? labelOf(el) + ' is required.' : '');
+    if (bad && !first) first = el;
+  }
+  if (first) first.focus();
+  return !first;
+}
+function show(n) {
+  cur = n;
+  steps.forEach((s, i) => s.hidden = i !== n);
+  $('progress').textContent = `Step ${n + 1} of ${N}`;
+  back.hidden = n === 0;
+  next.textContent = n === N - 1 ? 'Submit' : 'Next';
+  steps[n].querySelector('h2').focus();
+}
+
+// Slow save: busy for 1.5 s after blur.
+$('nickname').addEventListener('blur', () => {
+  const s = $('saving');
+  s.textContent = 'Saving...'; s.setAttribute('aria-busy', 'true');
+  setTimeout(() => { s.textContent = 'Saved'; s.setAttribute('aria-busy', 'false'); }, 1500);
+});
+// Lost value: cleared 300 ms after the first blur only.
+let blurred = false;
+$('employer').addEventListener('blur', () => {
+  if (blurred) return;
+  blurred = true;
+  setTimeout(() => { $('employer').value = ''; }, 300);
+});
+// Upload.
+$('resume').addEventListener('change', async e => {
+  const file = e.target.files[0], st = $('upload_status');
+  resume = '';
+  if (!file) { st.textContent = ''; return; }
+  st.textContent = 'Uploading...';
+  await new Promise(r => setTimeout(r, 600));
+  const fd = new FormData(); fd.append('file', file);
+  const r = await fetch('/f/upload' + q, {method: 'POST', body: fd}).catch(() => null);
+  if (!r || !r.ok) { st.textContent = 'Upload failed. Please try again.'; return; }
+  resume = (await r.json()).name;
+  st.textContent = resume;
+});
+
+back.addEventListener('click', () => show(cur - 1));
+next.addEventListener('click', async () => {
+  status.textContent = '';
+  if (cur < N - 1) {
+    if (!valid(steps[cur])) return;
+    if (cur === 1 && fault === 'next_stuck') return;
+    if (cur === 1 && fault === 'server_error_text') { status.textContent = 'The phone number needs an area code.'; return; }
+    // Only this fault probes the server at step 3; the server answers 401 and records nothing.
+    if (cur === 2 && fault === 'session_expired' && !signedIn) {
+      const r = await fetch('/f/submit' + q, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+      if (r.status === 401) { $('app').hidden = true; $('signin').hidden = false; $('signin').querySelector('h2').focus(); return; }
+    }
+    show(cur + 1); return;
+  }
+  const fields = {...Object.fromEntries(new FormData(f)), resume};
+  const r = await fetch('/f/submit' + q, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(fields)});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) { status.textContent = 'Submission failed: ' + (body.error || r.status); return; }
+  if (!body.confirmation) return; // fault: stay exactly as is, no message
+  f.hidden = true; $('progress').hidden = true;
+  $('number').textContent = body.confirmation;
+  const c = $('confirm'); c.hidden = false; c.focus();
+});
+$('signin_btn').addEventListener('click', () => {
+  signedIn = true; q = '';
+  $('availability').value = ''; $('resume').value = ''; resume = ''; $('upload_status').textContent = '';
+  $('signin').hidden = true; $('app').hidden = false;
+  show(2);
+});
+show(0);
+</script>
+</body></html>

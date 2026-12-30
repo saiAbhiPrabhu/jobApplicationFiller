@@ -1,0 +1,28 @@
+{
+  "answers": {
+    "first_name": "Maya",
+    "last_name": "Testerson",
+    "email": "maya.testerson@example.com",
+    "nickname": "May",
+    "phone": "(301) 555-0142",
+    "employer": "Sample Widgets Inc",
+    "resume": "resume.pdf",
+    "availability": "Two weeks",
+    "why": "I like fixing things."
+  },
+  "submission": {
+    "form": "f",
+    "fields": {
+      "first_name": "Maya",
+      "last_name": "Testerson",
+      "email": "maya.testerson@example.com",
+      "nickname": "May",
+      "phone": "(301) 555-0142",
+      "employer": "Sample Widgets Inc",
+      "availability": "Two weeks",
+      "why": "I like fixing things.",
+      "resume": "resume.pdf"
+    },
+    "files": []
+  }
+}
