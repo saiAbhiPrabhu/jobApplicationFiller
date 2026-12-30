@@ -1,0 +1,25 @@
+{
+  "answers": {
+    "first_name": "Maya",
+    "last_name": "Testerson",
+    "email": "maya.testerson@example.com",
+    "phone": "3015550142",
+    "country": "Canada",
+    "work_auth": "Yes, authorized",
+    "agree": true,
+    "resume": "resume.pdf"
+  },
+  "submission": {
+    "form": "a",
+    "fields": {
+      "first_name": "Maya",
+      "last_name": "Testerson",
+      "email": "maya.testerson@example.com",
+      "phone": "(301) 555-0142",
+      "country": "CA",
+      "work_auth": "yes",
+      "agree": "yes"
+    },
+    "files": ["resume.pdf"]
+  }
+}
