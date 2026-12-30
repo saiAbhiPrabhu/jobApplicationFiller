@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply: Support Engineer at Example Corp</title>
+<style>body{font:16px sans-serif;max-width:40rem;margin:2rem auto}label{display:block;margin-top:1rem}.err{color:#b00020;margin:.25rem 0}fieldset{margin-top:1rem}</style></head>
+<body>
+<main>
+<h1>Support Engineer at Example Corp</h1>
+<div id="root"></div>
+</main>
+<script src="react.production.min.js"></script>
+<script src="react-dom.production.min.js"></script>
+<script>
+const h = React.createElement;
+const { useState } = React;
+const NAMES = {first_name: 'First name', last_name: 'Last name', email: 'Email', has_experience: 'Work experience',
+  referrer: 'Referrer name'};
+
+function Field({id, label, value, onChange, onBlur, error, type}) {
+  return h(React.Fragment, null,
+    h('label', {htmlFor: id}, label),
+    h('input', {id, name: id, type: type || 'text', value, onChange: e => onChange(e.target.value), onBlur,
+      'aria-invalid': error ? 'true' : undefined, 'aria-describedby': error ? id + '_error' : undefined}),
+    error && h('p', {id: id + '_error', className: 'err'}, error));
+}
+
+function App() {
+  const [v, setV] = useState({first_name: '', last_name: '', email: '', has_experience: '',
+    source: '', referrer: '', job_0_employer: '', job_0_title: ''});
+  const [jobs, setJobs] = useState(1);
+  const [errors, setErrors] = useState({});
+  const [fileName, setFileName] = useState('');
+  const [status, setStatus] = useState('');
+  const [number, setNumber] = useState('');
+  const label = id => NAMES[id] || (id.endsWith('employer') ? 'Employer ' : 'Job title ') + (+id.split('_')[1] + 1);
+  const set = (id, val) => setV(p => ({...p, [id]: val}));
+  const ids = () => ['first_name', 'last_name', 'email', 'has_experience']
+    .concat(v.has_experience === 'yes' ? [...Array(jobs).keys()].flatMap(i => [`job_${i}_employer`, `job_${i}_title`]) : [])
+    .concat(v.source === 'referral' ? ['referrer'] : []);
+  const problem = (id, val) => !String(val || '').trim() ? label(id) + ' is required.' : '';
+  const blur = id => setErrors(p => ({...p, [id]: problem(id, v[id])}));
+  const txt = (id, type) => h(Field, {id, label: label(id), type, value: v[id] ?? '', onChange: x => set(id, x),
+    onBlur: () => blur(id), error: errors[id]});
+
+  function addJob() {
+    setTimeout(() => { setV(p => ({...p, [`job_${jobs}_employer`]: '', [`job_${jobs}_title`]: ''})); setJobs(n => n + 1); }, 1000);
+  }
+  function upload(e) {
+    const f = e.target.files[0];
+    setFileName(f ? f.name : '');
+    if (!f) return;
+    // the "parser" overwrites what the user typed, late and slightly differently
+    setTimeout(() => {
+      setV(p => ({...p, first_name: 'Mya', email: 'maya.testerson@example.org'}));
+      setErrors(p => ({...p, first_name: '', email: ''}));
+    }, 1500);
+  }
+  async function submit(e) {
+    e.preventDefault();
+    const form = e.target;
+    const errs = {};
+    ids().forEach(id => { errs[id] = problem(id, v[id]); });
+    setErrors(errs);
+    setStatus('');
+    if (Object.values(errs).some(Boolean)) return;
+    const r = await fetch('/c/submit', {method: 'POST', body: new FormData(form)});
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || !body.confirmation) { setStatus('Submission failed.'); return; }
+    setNumber(body.confirmation);
+  }
+  if (number) return h('div', {id: 'confirm', tabIndex: -1},
+    h('h2', null, 'Application received'), h('p', null, 'Confirmation number: ', h('span', {id: 'number'}, number)));
+
+  return h('form', {onSubmit: submit, noValidate: true},
+    txt('first_name'), txt('last_name'), txt('email', 'email'),
+    h('fieldset', null, h('legend', null, 'Do you have work experience?'),
+      ['yes', 'no'].map(x => h('label', {key: x},
+        h('input', {type: 'radio', name: 'has_experience', value: x, checked: v.has_experience === x,
+          onChange: () => { set('has_experience', x); setErrors(p => ({...p, has_experience: ''})); }}),
+        x === 'yes' ? ' Yes' : ' No')),
+      errors.has_experience && h('p', {className: 'err'}, errors.has_experience)),
+    v.has_experience === 'yes' && h('section', {'aria-label': 'Work history'},
+      h('h2', null, 'Work history'),
+      [...Array(jobs).keys()].map(i => h('div', {key: i}, txt(`job_${i}_employer`), txt(`job_${i}_title`))),
+      h('button', {type: 'button', onClick: addJob}, 'Add another job')),
+    h('label', {htmlFor: 'resume'}, 'Resume'),
+    h('input', {id: 'resume', name: 'resume', type: 'file', onChange: upload}),
+    h('p', {'aria-live': 'polite'}, fileName && 'Selected file: ' + fileName),
+    h('label', {htmlFor: 'source'}, 'How did you hear about us?'),
+    h('select', {id: 'source', name: 'source', value: v.source, onChange: e => set('source', e.target.value)},
+      h('option', {value: ''}, 'Select one'), h('option', {value: 'board'}, 'Job board'),
+      h('option', {value: 'referral'}, 'Employee referral'), h('option', {value: 'other'}, 'Other')),
+    v.source === 'referral' && txt('referrer'),
+    h('p', null, h('button', {type: 'submit'}, 'Submit')),
+    h('p', {role: 'alert', className: 'err'}, status));
+}
+ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+</script>
+</body></html>

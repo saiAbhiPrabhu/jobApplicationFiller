@@ -1,0 +1,46 @@
+{
+  "answers": {
+    "field1": "Mo",
+    "phone": "3015550142",
+    "email": "maya.testerson@example.com",
+    "city": "City 042",
+    "start_date": "03/02/2027",
+    "schedule": "Full-time",
+    "summary": "Detail-oriented, calm under pressure",
+    "resume": "resume.pdf"
+  },
+  "dynamic": {
+    "combobox_options": 500,
+    "combobox_delay_ms": 700,
+    "combobox_blur_without_click": "value lost",
+    "date_format": "MM/DD/YYYY",
+    "summary_silent_limit": 40,
+    "required_fields": ["phone", "email", "city", "start_date"],
+    "errors": "red text only, no ARIA"
+  },
+  "app_should_ask": {
+    "field1": "no label, placeholder or nearby text: the app cannot know what it is"
+  },
+  "app_can_infer": {
+    "phone": "placeholder only",
+    "email": "text in a nearby div",
+    "city": "role=combobox with nearby text",
+    "start_date": "format shown on the page",
+    "schedule": "hidden radios; click the visible label",
+    "summary": "nearby text; text is cut at 40 characters, so verify after filling",
+    "resume": "hidden file input; use set_input_files"
+  },
+  "submission": {
+    "form": "d",
+    "fields": {
+      "field1": "Mo",
+      "phone": "3015550142",
+      "email": "maya.testerson@example.com",
+      "city": "City 042",
+      "start_date": "03/02/2027",
+      "schedule": "full",
+      "summary": "Detail-oriented, calm under pressure"
+    },
+    "files": ["resume.pdf"]
+  }
+}
