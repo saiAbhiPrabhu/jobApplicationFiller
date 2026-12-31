@@ -21,7 +21,7 @@ FP = "fp1"
 
 @pytest.fixture(scope="module")
 def srv():
-    port = 18805 + 40 * int(os.environ.get("TEST_GROUP", 0))  # lets two halves run at once
+    port = 18805 + 1000 * int(os.environ.get("TEST_GROUP", 0))  # lets two halves run at once
     s = start_servers(port, port + 1)
     yield s
     s.stop()

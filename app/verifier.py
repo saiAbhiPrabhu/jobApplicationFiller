@@ -8,11 +8,14 @@ from playwright.sync_api import Error as PlaywrightError
 
 from app.filler import checked_wanted, date_order, date_parts
 from app.matcher import resolve_option
-from app.reader import _LIB, FieldGone, find, read_fields, wait_settled
+from app.reader import (
+    _LIB, FieldGone, PageInfo, confirmation_info, find, page_changed, read_fields, read_page, wait_settled,
+)
 from app.schemas import Result, Sensitivity
 
 _MS = 800
 _UPLOAD_LIMIT = 30.0
+_NOTHING_HAPPENED = 5.0
 
 # Returns two booleans only, so it is safe for fields the user enters.
 _STATE = "els => {" + _LIB + r"""
@@ -165,3 +168,68 @@ def _verify_upload(page, field, path, limit, should_stop, result):
                 return result("verified", shown, "no_error_present")
         page.wait_for_timeout(200)
     return result("could_not_confirm", "upload_not_confirmed")
+
+
+# ---- pages ----
+
+def _errors(info):
+    return set(info.page_errors) | {(f.label, f.error_text) for f in info.fields if f.error_text}
+
+
+def verify_advance(page, before, page_id, *, timeout=30.0,
+                   should_stop=lambda: False) -> tuple[Result, PageInfo]:
+    end, quiet_since, now = time.monotonic() + timeout, None, before
+
+    def result(status, *evidence):
+        return Result(field_id=before.page_id, status=status, evidence=list(evidence)), now
+
+    try:
+        while True:
+            settled = wait_settled(page, max(end - time.monotonic(), 0), should_stop)
+            now = read_page(page, page_id)
+            if not settled:
+                return result("could_not_confirm")
+            if _errors(now) - _errors(before):
+                return result("failed", "errors_shown")
+            # a page read in mid-navigation comes back empty, which is not a new step
+            if (now.fields or now.controls or now.heading) and page_changed(before, now):
+                return result("verified", "new_step")
+            quiet_since = quiet_since or time.monotonic()
+            if time.monotonic() - quiet_since >= _NOTHING_HAPPENED:
+                # errors left over from an earlier try count only once nothing else happens
+                return result("failed", "errors_shown") if _errors(now) else result("could_not_confirm")
+            page.wait_for_timeout(200)
+    except PlaywrightError:
+        return result("could_not_confirm")
+
+
+def verify_submission(page, before, page_id, *, timeout=30.0,
+                      should_stop=lambda: False) -> tuple[Result, PageInfo, str, str]:
+    """Only the page's own confirmation counts, never the click."""
+    end, now = time.monotonic() + timeout, before
+
+    def result(status, *evidence, text="", number=""):
+        return Result(field_id=before.page_id, status=status, evidence=list(evidence)), now, text, number
+
+    try:
+        while True:
+            settled = wait_settled(page, max(end - time.monotonic(), 0), should_stop)
+            # a confirmation is a clear signal even on a page that never stops moving
+            confirmed, text, number = confirmation_info(page)
+            now = read_page(page, page_id)
+            if confirmed:
+                return result("verified", "confirmation_text", *["confirmation_number"] * bool(number),
+                              text=text, number=number)
+            if _errors(now) - _errors(before):
+                return result("failed", "errors_shown")
+            if not settled:
+                return result("could_not_confirm")
+            # "new_step" lets the caller treat the press as an advance, so a bare thank-you
+            # or sign-in page must not count
+            is_step = now.page_type != "sign_in" and (
+                now.fields or any(c.role in ("next", "submit") for c in now.controls))
+            if is_step and page_changed(before, now):
+                return result("could_not_confirm", "new_step")
+            page.wait_for_timeout(200)
+    except PlaywrightError:
+        return result("could_not_confirm")

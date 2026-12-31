@@ -1,6 +1,8 @@
-"""Enters one value into one field, one handler per kind. Never claims success: verifier.py decides.
+"""Enters one value into one field, one handler per kind, and presses one control.
+Never claims success: verifier.py decides.
 
-Nothing here presses Enter, Next or Submit. Exceptions carry a reason code and the field id only.
+Nothing here presses Enter, and fill never presses Next or Submit: only press does, with the
+user's approval token. Exceptions carry a reason code (and the field id) only.
 """
 
 import os
@@ -11,8 +13,8 @@ from datetime import date
 from playwright.sync_api import Error as PlaywrightError
 
 from app.matcher import resolve_option
-from app.policy import PolicyError
-from app.reader import FieldGone, find, find_option
+from app.policy import PolicyError, classify_control
+from app.reader import FieldGone, find, find_control, find_option
 from app.schemas import Sensitivity
 
 _MS = 800  # no single browser call may block longer
@@ -23,6 +25,12 @@ class FillError(Exception):
     def __init__(self, reason: str, field_id: str):
         super().__init__(f"{reason}: {field_id}")
         self.reason, self.field_id = reason, field_id
+
+
+class PressError(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 # The prototype setter bypasses React's value tracker, so React sees the input event.
@@ -54,6 +62,56 @@ def fill(page, field, value, *, gate, token, fingerprint, second_try=False, shou
             raise FillError("gone", fid) from None
 
     _HANDLERS[field.kind](page, field, value, act, second_try)
+
+
+_ACTION = {"next": "advance", "submit": "submit", "uncertain": "submit", "start": "submit"}
+_DISABLED = "e => e.matches(':disabled') || e.getAttribute('aria-disabled') === 'true'"
+
+
+def _ready(page, control, should_stop):
+    """The same, enabled control that was read, or PressError."""
+    try:
+        loc = find_control(page, control)
+        disabled = loc.evaluate(_DISABLED, timeout=_MS)
+    except (PlaywrightError, FieldGone):
+        raise PressError("gone") from None
+    if disabled:
+        raise PressError("disabled")
+    if should_stop():
+        raise PressError("stopped")
+    return loc
+
+
+def _click_once(loc):
+    try:
+        loc.click(timeout=_MS)
+    except PlaywrightError:  # the click may have landed, so it is never repeated
+        raise PressError("click_unclear") from None
+
+
+def press(page, control, *, gate, token, fingerprint, answers=None, before_click=None,
+          should_stop=lambda: False) -> None:
+    """One approved click on a forward control. before_click runs after the token is used up;
+    if it raises, nothing is clicked."""
+    action = _ACTION.get(control.role)
+    if action is None:
+        raise PressError("not_forward")
+    if token is None:
+        raise PolicyError("approval is missing")
+    loc = _ready(page, control, should_stop)
+    gate.consume(token, action, control.control_id, fingerprint, answers)
+    if before_click:
+        before_click()
+    _click_once(loc)
+
+
+def press_plain(page, control, *, should_stop=lambda: False) -> None:
+    """One click on a control that moves no form forward, such as Add another job."""
+    # "uncertain" is classify_control's answer when neither text holds a Submit or Next word
+    words = classify_control(control.visible_text, control.accessible_name, page_type="step")
+    if control.role != "other" or words != "uncertain":
+        raise PressError("not_forward")
+    _click_once(_ready(page, control, should_stop))
 
 
 def _type_text(loc, value, act, second_try, fid):
