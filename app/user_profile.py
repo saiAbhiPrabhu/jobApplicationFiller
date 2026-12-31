@@ -1,5 +1,6 @@
 """Profile model, storage and input checks. Messages are exact per the spec table."""
 
+import mimetypes
 import re
 from pathlib import Path
 
@@ -130,7 +131,10 @@ def check_resume(path, accepted_types: list[str] | None = None) -> Path:
     p = Path(str(path).strip().strip('"'))
     if not p.is_file():
         raise InputError("I can’t find that file.")
-    if accepted_types and p.suffix.lower() not in {t.lower() for t in accepted_types}:
+    mime = mimetypes.guess_type(p.name)[0] or ""
+    types = [t.strip().lower() for t in accepted_types or () if t.strip()]  # ".pdf", "application/pdf" or "image/*"
+    if types and not any(t in (p.suffix.lower(), mime, "*/*") or t.endswith("/*") and mime.startswith(t[:-1])
+                         for t in types):
         raise InputError("This site doesn’t accept that file type.")
     return p
 

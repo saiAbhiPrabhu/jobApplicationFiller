@@ -66,6 +66,7 @@ class Field(Strict):
     required: bool = False
     disabled: bool = False
     max_length: int | None = None
+    accept: str = ""  # a file input's own list of types
     current_value: str | None = None
     is_empty: bool = True
     help_text: str = ""

@@ -30,7 +30,7 @@ from app.storage import StorageError
 from app.user_profile import (InputError, SavedAnswer, can_save_answer, check_resume, clean_email,
                               clean_job_url, clean_month, clean_phone, clean_required, get_value,
                               reject_forbidden)
-from app.verifier import (PRIVATE_NOW, received_lines, user_enters_state, value_now, verify_advance,
+from app.verifier import (PRIVATE_NOW, file_lines, received_lines, user_enters_state, value_now, verify_advance,
                           verify_field, verify_submission)
 
 NORMAL, ENTERS = Sensitivity.NORMAL, Sensitivity.USER_ENTERS
@@ -932,7 +932,8 @@ class Runner:
                 return self._record(f, "failed", by, value)  # records nothing: the user is handed it
             error = {"not_offered": "That isn’t one of the options.",
                      "too_long": "That answer is too long for this field.",
-                     "file_missing": "I can’t find that file."}.get(result)
+                     "file_missing": "I can’t find that file.",
+                     "file_type": "This site doesn’t accept that file type."}.get(result)
             if again or not error:
                 break
             asked = True
@@ -941,7 +942,13 @@ class Runner:
 
     def _enter(self, f, value, by, info):
         """Fill and verify, once more if needed. Returns "verified" or why not."""
-        reason = "failed"
+        reason, already = "failed", []
+        if f.kind == "file":
+            try:
+                check_resume(value, f.accept.split(","))
+            except InputError:
+                return "file_type" if os.path.isfile(str(value)) else "file_missing"
+            already = file_lines(self.page, f, value)
         for attempt in (1, 2):
             self._check()
             self._filling()
@@ -960,7 +967,8 @@ class Runner:
                 continue
             self._move(S.VERIFYING)
             result = verify_field(self.page, f, value, timeout=self.config.time_limits.field_fill_s,
-                                  attempts=attempt, answered_by=by, should_stop=self.commands.should_stop)
+                                  attempts=attempt, answered_by=by, should_stop=self.commands.should_stop,
+                                  already=already)
             self._check()
             if result.status == "verified":
                 return result.status
@@ -1044,7 +1052,8 @@ class Runner:
             return "yes" if parsed else "no"
 
         if f.kind == "file":
-            question, check = Question(kind="file", voice_allowed=False, **extra), lambda v: str(check_resume(v))
+            question, check = Question(kind="file", voice_allowed=False, **extra), lambda v: str(
+                check_resume(v, f.accept.split(",")))
         elif f.kind == "checkbox":
             question, check = Question(kind="yes_no", **{**extra, "default_focus": "no"}), yes_no
         elif f.options:
@@ -1317,17 +1326,17 @@ class Runner:
 
     def _approve_submit(self, info, control):
         company = self.state.company
+        for r in self._done.values():  # flagged items are read without being asked
+            if r["status"] == "confirmed_by_user":
+                self._say(f"Please note: {r['label']} was confirmed by you. I could not check it.")
+            elif r["status"] != "verified" and r["status"] != "skipped":
+                self._say(f"Please note: {r['label']} is not confirmed.")
         if control.role != "submit":
             name = control.visible_text or control.accessible_name
             if not name and self._model_on():
                 name = self._guess_label(control, f"{self._n} {control.locator}")
             what = f"a button named {name}" if name else "a button with no label"
             return self._yes(f"There is {what}. It may send your application to {company}. Press it?")
-        for r in self._done.values():  # flagged items are read without being asked
-            if r["status"] == "confirmed_by_user":
-                self._say(f"Please note: {r['label']} was confirmed by you. I could not check it.")
-            elif r["status"] != "verified" and r["status"] != "skipped":
-                self._say(f"Please note: {r['label']} is not confirmed.")
         text = messages.before_submit(sum(r["by"] == "user" for r in self._done.values()), company)
         confirm = getattr(self.prompt, "confirm_submit", None)
         if confirm:
@@ -1345,8 +1354,10 @@ class Runner:
         self._move(S.REVIEWING)
         answers = self._answers(info)  # what the user is about to approve
         onward = re.search(r"\b(next|continue|proceed|review)\b", control.visible_text, re.I)
-        if onward or info.step and info.total and info.step < info.total:  # may only open a step (R30)
-            self._say(self._summary(info, [r for r in self._done.values() if r["page"] == self._n]))
+        # may only open a step (R30); what is not confirmed is read by _approve_submit
+        if control.role != "submit" or onward or info.step and info.total and info.step < info.total:
+            self._say(self._summary(info, [r for r in self._done.values()
+                                           if r["page"] == self._n and r["status"] in (*_GOOD, "skipped")]))
         yes = self._approve_submit(info, control)
         if self.commands.change or not yes:
             self._move(S.READING)

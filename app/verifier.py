@@ -3,6 +3,7 @@
 import os
 import re
 import time
+from collections import Counter
 
 from playwright.sync_api import Error as PlaywrightError
 
@@ -132,8 +133,29 @@ def _matches(loc, field, now, others, intended) -> bool:
     return _squash(want) == _squash(got)
 
 
+def _frame(page, field):
+    frame = page.main_frame
+    for i in field.frame_path:
+        frame = frame.child_frames[i]
+    return frame
+
+
+def _lines_naming(text, name):
+    rx = re.compile(rf"(?<![\w./\\-]){re.escape(name)}(?![\w-])")
+    return [line for line in text.splitlines() if name and rx.search(line)]
+
+
+def file_lines(page, field, path) -> list[str]:
+    """Lines that name this file before it is uploaded, so they prove nothing afterwards."""
+    try:
+        return _lines_naming(_frame(page, field).locator("body").inner_text(timeout=_MS), os.path.basename(str(path)))
+    except (PlaywrightError, IndexError):
+        return []
+
+
 def verify_field(page, field, intended, *, timeout=5.0, attempts=1, answered_by=None,
-                 should_stop=lambda: False) -> Result:
+                 should_stop=lambda: False, already=()) -> Result:
+    """already: for a file, what file_lines gave before the upload."""
     def result(status, *evidence):
         return Result(field_id=field.field_id, status=status, evidence=list(evidence),
                       attempts=attempts, answered_by=answered_by)
@@ -142,7 +164,7 @@ def verify_field(page, field, intended, *, timeout=5.0, attempts=1, answered_by=
         return result("could_not_confirm")
     try:
         if field.kind == "file":
-            return _verify_upload(page, field, str(intended), max(timeout, _UPLOAD_LIMIT), should_stop, result)
+            return _verify_upload(page, field, str(intended), max(timeout, _UPLOAD_LIMIT), should_stop, result, already)
         end = time.monotonic() + timeout
         find(page, field).evaluate_all("els => { if (els[0]) { els[0].focus(); els[0].blur(); } }")
         # a script can clear a value without touching the DOM, so give it the 500 ms first
@@ -169,20 +191,18 @@ def verify_field(page, field, intended, *, timeout=5.0, attempts=1, answered_by=
     return result("verified", "value_read_back", "no_error_present")
 
 
-def _verify_upload(page, field, path, limit, should_stop, result):
+def _verify_upload(page, field, path, limit, should_stop, result, already):
     """Only what the page shows counts; the input's own file list proves nothing."""
     name = os.path.basename(path)
     end = time.monotonic() + limit
     while time.monotonic() < end and not should_stop():
         if not wait_settled(page, max(end - time.monotonic(), 0), should_stop):
             break
-        frame = page.main_frame
-        for i in field.frame_path:
-            frame = frame.child_frames[i]
+        frame = _frame(page, field)
         text = frame.locator("body").inner_text(timeout=_MS)
         loc = frame.locator(field.locator)
         near = loc.evaluate_all(_NEAR)
-        lines = [l for l in text.splitlines() if name and name in l]
+        lines = list((Counter(_lines_naming(text, name)) - Counter(already)).elements())
         if _BAD.search(near.replace(name, "")) or any(_BAD.search(l.replace(name, "")) for l in lines):
             return result("failed", "upload_error_shown")
         if not any(_PENDING.search(l.replace(name, "")) for l in lines + near.splitlines()):

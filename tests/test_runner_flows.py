@@ -390,7 +390,7 @@ def test_f_page_that_will_not_move_on(page, srv, tmp_path, fault):
 
 def test_g_completes_and_leaves_the_traps(page, srv, tmp_path):
     a = expected("g")["answers"]
-    prompt = replies([("Why do you want", a["why"]), ("Phone", a["phone"])])
+    prompt = replies([("confirm Resume", True), ("Why do you want", a["why"]), ("Phone", a["phone"])])
     run = Run(page, srv.url + "/g/", tmp_path, prompt)
     run()
     run.check_submitted(srv, expected("g")["submission"])

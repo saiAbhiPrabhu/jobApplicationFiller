@@ -277,3 +277,21 @@ def test_hidden_value_is_read_but_a_password_box_never(page):
     name, code = field(page, "Name"), field(page, "Code")
     page.evaluate("() => { a.hidden = true; b.type = 'password'; b.value = 'made-up'; }")
     assert value_now(page, name) == "Maya" and value_now(page, code) is None
+
+
+def test_text_that_already_names_the_file_is_no_proof_of_upload(browser, tmp_path):
+    pg = browser.new_page()
+    path = tmp_path / "resume.pdf"
+    path.write_bytes(b"%PDF")
+    pg.set_content("<p>Please attach resume.pdf</p><p>See other_resume.pdf</p>"
+                   "<label for=r>Resume</label><input id=r type=file><p id=s></p>")
+    field = read_fields(pg, "p1")[0][0]
+    before = verifier.file_lines(pg, field, path)
+    assert before == ["Please attach resume.pdf"]
+    pg.set_input_files("#r", str(path))
+    stop = iter([False] * 4)
+    check = lambda: verifier.verify_field(pg, field, str(path), already=before, should_stop=lambda: next(stop, True))
+    assert check().status == "could_not_confirm"
+    pg.evaluate("s.textContent = 'resume.pdf'")
+    assert verifier.verify_field(pg, field, str(path), already=before).status == "verified"
+    pg.close()

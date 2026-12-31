@@ -497,6 +497,7 @@ const result = entries.map(g => {
     required: g.els.some(e => e.required || e.getAttribute("aria-required") === "true")
       || markedRequired(isG ? (el.closest(GROUP) || el) : el),
     disabled: g.els.every(disabledOf), max_length: ml > 0 ? ml : null,
+    accept: el.type === "file" ? T(el.getAttribute("accept")) : "",
     is_empty: emptyOf(g), help_text: help.filter(Boolean).join(" "),
     section: g.sec, section_index: g.secIdx,
   };
@@ -596,7 +597,7 @@ def read_fields(page, page_id):
                 autocomplete=it["autocomplete"], section=it["section"], section_index=it["section_index"],
                 label=it["label"], label_source=it["label_source"], kind=it["kind"],
                 options=it["options"], required=it["required"], disabled=it["disabled"],
-                max_length=it["max_length"], is_empty=it["is_empty"], help_text=it["help_text"],
+                max_length=it["max_length"], accept=it["accept"], is_empty=it["is_empty"], help_text=it["help_text"],
                 current_value=value["value"] if value else None,
                 error_text=(value["error"] or None) if value else None,
                 locator=it["locator"], sensitivity=cls, sensitivity_reason=reason,
