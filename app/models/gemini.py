@@ -1,7 +1,7 @@
 """Gemini over REST (generateContent, JSON-schema output). Standard library only.
 
-UNVERIFIED against the live API: the endpoint shape, the `responseJsonSchema` field and the
-default model name were written from memory and have not been called.
+NOT YET CALLED LIVE. Model and prices come from Google's documentation (December 2026). Its pages
+disagree on the schema field: `responseJsonSchema` (used here) or a `responseFormat` wrapper.
 """
 
 import base64
@@ -55,8 +55,8 @@ class GeminiAdapter:
     name = "gemini"
     supports_images = True
     IS_DEFAULT = True
-    DEFAULT_MODEL = "gemini-2.5-flash"  # unverified: confirm structured output and image input
-    DEFAULT_PRICE_IN = Decimal("0.30")  # USD per million tokens, unverified
+    DEFAULT_MODEL = "gemini-3.5-flash-lite"  # confirm structured output and image input with a live call
+    DEFAULT_PRICE_IN = Decimal("0.30")  # USD per million tokens; output includes thinking tokens
     DEFAULT_PRICE_OUT = Decimal("2.50")
 
     def __init__(self, config, http=None, get_key=None):
