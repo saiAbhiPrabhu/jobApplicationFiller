@@ -73,7 +73,10 @@ def classify(label, *, name="", autocomplete="", input_type="", pattern="", near
     if input_type.lower() == "password":
         return ENTERS, "rule:password_input"
     own = [_norm(t) for t in (label, name, autocomplete)]
-    if not _PLAIN_LABEL.fullmatch(own[0]):
+    plain = _PLAIN_LABEL.fullmatch(own[0])
+    if plain:  # text around a clearly named field must not change what the app does (A6)
+        help_texts = ()
+    else:
         own.append(_norm(nearby))
     # the raw pattern keeps its punctuation, which _norm would destroy
     texts = own + [_norm(o) for o in (*options, *also)] + [_norm(_asks(h)) for h in help_texts] + [pattern.lower()]

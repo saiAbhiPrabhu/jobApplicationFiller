@@ -109,10 +109,13 @@ def _key_for(field: Field, profile: Profile) -> str | None:
     if field.kind == "file":
         return _first(_FILES, label)
     sect = _n(field.section)
-    if re.search(r"work|employ|experience|job", sect) and (a := _first(_WORK, label)):
-        return f"work[{field.section_index}].{a}"
-    if re.search(r"educat|school|universit|degree", sect) and (a := _first(_EDU, label)):
-        return f"education[{field.section_index}].{a}"
+    name, index = label, field.section_index
+    if numbered := re.fullmatch(r"(.+?) (\d+)", label):  # "Employer 2" under one heading
+        name, index = numbered[1], int(numbered[2]) - 1
+    if re.search(r"work|employ|experience|job", sect) and (a := _first(_WORK, name)):
+        return f"work[{index}].{a}"
+    if re.search(r"educat|school|universit|degree", sect) and (a := _first(_EDU, name)):
+        return f"education[{index}].{a}"
     if k := next((k for rx, k in _LABELS if rx.fullmatch(label)), None):
         return k
     for i, sa in enumerate(profile.saved_answers):

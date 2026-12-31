@@ -70,7 +70,7 @@ def replies(extra=()):
     """First fragment found in the question wins. A callable reply is called for its value."""
     table = [*extra, ("Is that right?", True), ("Do you want to continue?", True),
              ("hear every answer", False), ("Save this answer", False), ("Submit to", True),
-             ("Continue", True), ("authorized to work in this country", "Yes, authorized"),
+             ("Continue", True), ("What next?", "Stop"), ("authorized to work in this country", "Yes, authorized"),
              ("authorized to work here", "Yes"), ("privacy policy", True),
              ("Why do you want", "I enjoy making products easier to use.")]
 
@@ -167,7 +167,9 @@ def test_no_sends_nothing(page, srv, tmp_path, no_at):
     runner, _, log = make(page, small(page, srv), tmp_path, prompt)
     assert runner.run().state == State.STOPPED
     assert sent(srv) == [] and log.find(runner.state.url) is None
-    assert no_at in prompt.asked[-1].text
+    # a No at Submit asks what to do next; the start questions end the run
+    assert ("What next?" in prompt.asked[-1].text) == (no_at == "Submit to")
+    assert no_at in prompt.asked[-2 if no_at == "Submit to" else -1].text
 
 
 def test_no_at_next_does_not_advance(page, srv, tmp_path):
@@ -178,6 +180,18 @@ def test_no_at_next_does_not_advance(page, srv, tmp_path):
 
 @pytest.mark.parametrize("url", ["http://example.com/job", "not a link"])
 def test_bad_link_is_refused(page, srv, tmp_path, url):
+    prompt = replies()
+    runner, said, _ = make(page, url, tmp_path, prompt)
+    assert runner.run().state == State.STOPPED
+    assert "I can’t open that as a secure job link." in said.history and not prompt.asked
+
+
+@pytest.mark.parametrize("how", ["dead", "http"])
+def test_link_that_does_not_open_securely(page, srv, tmp_path, how):
+    url = srv.url + "/away/"
+    page.route(url, lambda r: r.abort() if how == "dead" else r.fulfill(
+        status=302, headers={"location": "http://jobs.example.com/1"}))
+    page.route("http://jobs.example.com/1", lambda r: r.fulfill(content_type="text/html", body="<h1>Job</h1>"))
     prompt = replies()
     runner, said, _ = make(page, url, tmp_path, prompt)
     assert runner.run().state == State.STOPPED
@@ -278,14 +292,14 @@ def test_prefilled_value_that_differs_is_the_users_choice(page, srv, tmp_path):
     assert sent(srv)[0]["fields"] == {"first_name": "Mya"}
 
 
-def test_field_the_user_must_enter_ends_the_run(page, srv, tmp_path):
+def test_field_the_user_must_enter_is_handed_over_and_stop_ends_it(page, srv, tmp_path):
     url = srv.url + "/pw/"
     page.route(url, lambda r: r.fulfill(content_type="text/html", body=(
         "<h1>Tester at Example Corp</h1><form><label for=s>Social Security number</label>"
         "<input id=s><button>Submit</button></form>")))
-    runner, said, _ = make(page, url, tmp_path, replies())
+    runner, _, _ = make(page, url, tmp_path, replies([("go to the field?", "Stop")]))
     assert runner.run().state == State.STOPPED
-    assert page.input_value("#s") == "" and any("without entering it" in m for m in said.history)
+    assert page.input_value("#s") == "" and sent(srv) == []
 
 
 def test_a_sensitive_profile_answer_is_never_used_unasked(page, srv, tmp_path, monkeypatch):
