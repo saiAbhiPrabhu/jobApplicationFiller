@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply: Support Specialist at Example Corp</title>
+<style>body{font:16px sans-serif;max-width:40rem;margin:2rem auto}label{display:block;margin-top:1rem}.err{color:#b00020}</style></head>
+<body>
+<main>
+<h1>Support Specialist at Example Corp</h1>
+<p id="progress" aria-live="polite"></p>
+<form id="f" novalidate>
+  <section data-title="Contact">
+    <h2 tabindex="-1">Contact</h2>
+    <label for="first_name">First name</label><input id="first_name" name="first_name" required>
+    <label for="last_name">Last name</label><input id="last_name" name="last_name" required>
+    <label for="email">Email</label><input id="email" name="email" type="email" required>
+    <label for="phone">Phone</label><input id="phone" name="phone" type="tel" required>
+  </section>
+  <section data-title="Work history" hidden>
+    <h2 tabindex="-1">Work history</h2>
+    <label for="employer">Employer</label><input id="employer" name="employer" required>
+    <label for="job_title">Job title</label><input id="job_title" name="job_title" required>
+  </section>
+  <section data-title="Education" hidden>
+    <h2 tabindex="-1">Education</h2>
+    <label for="school">School</label><input id="school" name="school" required>
+    <label for="degree">Degree</label><input id="degree" name="degree" required>
+  </section>
+  <section data-title="Questions" hidden>
+    <h2 tabindex="-1">Questions</h2>
+    <label for="why">Why do you want this job?</label><textarea id="why" name="why" required></textarea>
+    <label for="work_auth">Are you authorized to work here?</label>
+    <select id="work_auth" name="work_auth" required>
+      <option value="">Select</option><option value="yes">Yes</option><option value="no">No</option>
+    </select>
+  </section>
+  <section data-title="Review" hidden>
+    <h2 tabindex="-1">Review your application</h2>
+    <dl id="review"></dl>
+  </section>
+  <p><button type="button" id="back" hidden>Back</button> <button type="button" id="next">Next</button></p>
+</form>
+<div id="confirm" tabindex="-1" hidden>
+  <h2>Application received</h2>
+  <p>Confirmation number: <span id="number"></span></p>
+</div>
+<p id="status" role="alert" class="err"></p>
+</main>
+<script>
+const fault = new URLSearchParams(location.search).get('fault');
+const q = fault ? '?fault=' + encodeURIComponent(fault) : '';
+const f = document.getElementById('f');
+const steps = [...f.querySelectorAll('section')];
+const next = document.getElementById('next'), back = document.getElementById('back');
+const progress = document.getElementById('progress'), status = document.getElementById('status');
+let cur = 0;
+
+setInterval(() => fetch('/b/poll' + q).catch(() => {}), 300);
+
+const labelOf = el => f.querySelector(`label[for="${el.id}"]`).textContent;
+function setError(el, msg) {
+  let e = document.getElementById(el.id + '_error');
+  if (!msg) { if (e) e.remove(); el.removeAttribute('aria-invalid'); el.removeAttribute('aria-describedby'); return; }
+  if (!e) { e = document.createElement('p'); e.id = el.id + '_error'; e.className = 'err'; el.after(e); }
+  e.textContent = msg;
+  el.setAttribute('aria-invalid', 'true');
+  el.setAttribute('aria-describedby', e.id);
+}
+function valid(step) {
+  let first = null;
+  for (const el of step.querySelectorAll('[required]')) {
+    const bad = !el.value.trim();
+    setError(el, bad ? labelOf(el) + ' is required.' : '');
+    if (bad && !first) first = el;
+  }
+  if (first) first.focus();
+  return !first;
+}
+function show(n) {
+  cur = n;
+  steps.forEach((s, i) => s.hidden = i !== n);
+  progress.textContent = `Step ${n + 1} of 5`;
+  back.hidden = n === 0;
+  next.textContent = n === 4 ? 'Submit' : 'Next';
+  if (n === 4) {
+    const dl = document.getElementById('review'); dl.replaceChildren();
+    for (const el of f.querySelectorAll('input,textarea,select')) {
+      const dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = labelOf(el);
+      dd.textContent = el.tagName === 'SELECT' ? el.selectedOptions[0].text : el.value;
+      dl.append(dt, dd);
+    }
+  }
+  steps[n].querySelector('h2').focus();
+}
+back.addEventListener('click', () => show(cur - 1));
+next.addEventListener('click', async () => {
+  status.textContent = '';
+  if (cur < 4) { if (valid(steps[cur])) show(cur + 1); return; }
+  const fields = Object.fromEntries(new FormData(f));
+  const r = await fetch('/b/submit' + q, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(fields)});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) { status.textContent = 'Submission failed: ' + (body.error || r.status); return; }
+  if (!body.confirmation) { status.textContent = 'Submitted, but no confirmation was returned.'; return; }
+  f.hidden = true; progress.hidden = true;
+  document.getElementById('number').textContent = body.confirmation;
+  const c = document.getElementById('confirm'); c.hidden = false; c.focus();
+});
+show(0);
+</script>
+</body></html>

@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply: Accessibility Analyst at Example Corp</title>
+<style>body{font:16px sans-serif;max-width:40rem;margin:2rem auto}label{display:block;margin-top:1rem}.err{color:#b00020}</style></head>
+<body>
+<main>
+<h1>Accessibility Analyst at Example Corp</h1>
+<form id="f" novalidate>
+  <label for="first_name">First name</label>
+  <input id="first_name" name="first_name" required autocomplete="given-name">
+  <label for="last_name">Last name</label>
+  <input id="last_name" name="last_name" required autocomplete="family-name">
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" required autocomplete="email">
+  <label for="phone">Phone</label>
+  <input id="phone" name="phone" type="tel" required autocomplete="tel">
+  <label for="country">Country</label>
+  <select id="country" name="country" required>
+    <option value="">Select a country</option>
+    <option value="US">United States</option>
+    <option value="CA">Canada</option>
+    <option value="GB">United Kingdom</option>
+  </select>
+  <fieldset>
+    <legend>Are you authorized to work in this country?</legend>
+    <label><input type="radio" name="work_auth" value="yes"> Yes, authorized</label>
+    <label><input type="radio" name="work_auth" value="no"> No, I need sponsorship</label>
+  </fieldset>
+  <label><input type="checkbox" name="agree" value="yes"> I agree to the privacy policy</label>
+  <label for="resume">Resume</label>
+  <input id="resume" name="resume" type="file">
+  <p id="resume_name" aria-live="polite"></p>
+  <button type="submit">Submit</button>
+</form>
+<div id="confirm" tabindex="-1" hidden>
+  <h2>Application received</h2>
+  <p>Confirmation number: <span id="number"></span></p>
+</div>
+<p id="status" role="alert" class="err"></p>
+</main>
+<script>
+const fault = new URLSearchParams(location.search).get('fault');
+const q = fault ? '?fault=' + encodeURIComponent(fault) : '';
+const f = document.getElementById('f');
+const required = {first_name:'First name', last_name:'Last name', email:'Email', phone:'Phone', country:'Country'};
+
+function setError(el, msg) {
+  let e = document.getElementById(el.id + '_error');
+  if (!msg) { if (e) e.remove(); el.removeAttribute('aria-invalid'); el.removeAttribute('aria-describedby'); return; }
+  if (!e) { e = document.createElement('p'); e.id = el.id + '_error'; e.className = 'err'; el.after(e); }
+  e.textContent = msg;
+  el.setAttribute('aria-invalid', 'true');
+  el.setAttribute('aria-describedby', e.id);
+}
+function check(el) {
+  const bad = !el.value.trim();
+  setError(el, bad ? required[el.id] + ' is required.' : '');
+  return !bad;
+}
+const phone = document.getElementById('phone');
+phone.addEventListener('blur', () => {
+  const d = phone.value.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+  if (d.length === 10) phone.value = `(${d.slice(0,3)}) ${d.slice(3,6)}-${d.slice(6)}`;
+});
+document.getElementById('resume').addEventListener('change', async ev => {
+  const file = ev.target.files[0];
+  document.getElementById('resume_name').textContent = file ? 'Selected file: ' + file.name : '';
+});
+f.addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const status = document.getElementById('status');
+  status.textContent = '';
+  const results = Object.keys(required).map(id => check(document.getElementById(id)));
+  if (results.includes(false)) { f.querySelector('[aria-invalid]').focus(); return; }
+  const r = await fetch('/a/submit' + q, {method: 'POST', body: new FormData(f)});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) { status.textContent = 'Submission failed: ' + (body.error || r.status); return; }
+  if (!body.confirmation) { status.textContent = 'Submitted, but no confirmation was returned.'; return; }
+  f.hidden = true;
+  document.getElementById('number').textContent = body.confirmation;
+  const c = document.getElementById('confirm'); c.hidden = false; c.focus();
+});
+</script>
+</body></html>

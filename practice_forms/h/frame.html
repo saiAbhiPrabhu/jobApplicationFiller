@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Referral</title></head>
+<body style="font:16px sans-serif;margin:4px">
+<label for="code">Referral code</label> <input id="code" autocomplete="off">
+<script>
+// the parent page is always on the port one below this server's
+const parentOrigin = 'http://127.0.0.1:' + (+location.port - 1);
+document.getElementById('code').addEventListener('input', e =>
+  parent.postMessage({frameValue: e.target.value}, parentOrigin));
+</script>
+</body></html>

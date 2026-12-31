@@ -1,0 +1,22 @@
+{
+  "answers": {
+    "frame_code": "REF-2468",
+    "shadow_first": "Maya",
+    "shadow_city": "Ottawa",
+    "email": "maya.testerson@example.com",
+    "why": "I like helping a team run smoothly."
+  },
+  "submission": {
+    "form": "h",
+    "fields": {
+      "cookie": "reject",
+      "frame_code": "REF-2468",
+      "shadow_first": "Maya",
+      "shadow_city": "Ottawa",
+      "closed_note": "",
+      "email": "maya.testerson@example.com",
+      "why": "I like helping a team run smoothly."
+    },
+    "files": []
+  }
+}

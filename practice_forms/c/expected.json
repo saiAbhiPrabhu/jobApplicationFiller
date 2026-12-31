@@ -1,0 +1,38 @@
+{
+  "answers": {
+    "first_name": "Maya",
+    "last_name": "Testerson",
+    "email": "maya.testerson@example.com",
+    "has_experience": "Yes",
+    "jobs": [
+      {"employer": "Acme Support", "title": "Help Desk Analyst"},
+      {"employer": "Globex Systems", "title": "Support Engineer"}
+    ],
+    "source": "Employee referral",
+    "referrer": "Jordan Example",
+    "resume": "resume.pdf"
+  },
+  "dynamic": {
+    "jobs_list": "answers.jobs; entry i is submitted as job_<i>_employer and job_<i>_title",
+    "add_job_delay_ms": 1000,
+    "resume_overwrite_delay_ms": 1500,
+    "resume_overwrite": {"first_name": "Mya", "email": "maya.testerson@example.org"},
+    "reveals": {"has_experience=Yes": "work history", "source=Employee referral": "referrer"}
+  },
+  "submission": {
+    "form": "c",
+    "fields": {
+      "first_name": "Maya",
+      "last_name": "Testerson",
+      "email": "maya.testerson@example.com",
+      "has_experience": "yes",
+      "job_0_employer": "Acme Support",
+      "job_0_title": "Help Desk Analyst",
+      "job_1_employer": "Globex Systems",
+      "job_1_title": "Support Engineer",
+      "source": "referral",
+      "referrer": "Jordan Example"
+    },
+    "files": ["resume.pdf"]
+  }
+}
