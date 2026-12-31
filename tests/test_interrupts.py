@@ -296,3 +296,40 @@ def test_blob_and_image_button_on_a_confirmed_host_are_not_asked_about(make):
     page.evaluate("location = URL.createObjectURL(new Blob(['<p>x'], {type: 'text/html'}))")
     page.wait_for_url("blob:**")
     assert it.check_domain() is True and prompt.asked == []
+
+
+@pytest.mark.parametrize("message,accepted", [
+    ("Submit your application?", True),
+    ("Are you sure you want to submit? You cannot make changes afterwards.", True),
+    ("Send application now?", True),
+    ("Your application will be submitted to Example Corp. Continue?", True),
+    ("Finish your job application?", True),
+    ("Also share your data with our partners?", False),
+    ("Submit your application and receive marketing emails?", False),
+    ("Submit your application? You agree to the terms.", False),
+    ("Submit application? A $25 fee applies.", False),
+    ("Delete your application?", False),
+    ("Leave without submitting?", False),
+    ("Submit your application?" + " " * 300 + "This also subscribes you.", False),
+])
+def test_only_a_confirm_about_sending_is_accepted(make, message, accepted):
+    it, page, said, _ = make()
+    with it.expect_dialog("confirm"):
+        assert page.evaluate("m => confirm(m)", message) is accepted
+    assert len(said) == 1
+
+
+def test_hand_over_instruction_comes_before_page_text(make):
+    it, page, said, prompt = make([("sign in", Answer(action="done"))])
+    page.set_content("<h1>Job</h1><h2>Welcome back</h2><label>Password<input type=password></label>")
+    assert it.hand_over(read_page(page, "p1")) == "done"
+    assert prompt.asked[0].text.endswith("press Done. The page says: Welcome back")
+
+
+@pytest.mark.parametrize("text, covered", [
+    ("Are you sure?", True), ("Are you sure you want to continue?", True), ("Submit your application now?", True),
+    ("Are you sure? This deletes your profile.", False), ("Are you sure you want to leave?", False),
+    ("Continue and share your data with partners?", False)])
+def test_which_confirms_the_submit_yes_covers(text, covered):
+    from app.interrupts import _MORE, _SENDING
+    assert bool(_SENDING.search(text) and not _MORE.search(text)) is covered

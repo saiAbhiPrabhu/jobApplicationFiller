@@ -263,24 +263,18 @@ def test_sign_in_is_saved_only_after_yes_and_never_after_a_private_entry(tmp_pat
         def storage_state(self):
             return {"cookies": [{"name": "s", "value": "v", "domain": "jobs.example.com", "path": "/"}]}
 
-    page = type("P", (), {"url": "https://jobs.example.com/login"})()
-    watch = app_main._Watch(window)
-    watch.runner = type("R", (), {"_private": False, "page": page})()
-    window.replies = [("sign in", Answer(action="done"))]
-    watch.ask(Question(text="This page needs you to sign in. Press Done.", kind="handoff"))
-    assert watch.signed_in_on == "jobs.example.com"
-    watch.signed_in_on, window.asked[:] = None, []
+    run = type("R", (), {"signed_in_on": None, "private_entered": False})()
     path = app_main.signins._path("jobs.example.com")
-    p._offer_sign_in(Context(), "jobs.example.com", watch)  # no sign-in happened
-    watch.signed_in_on, watch.runner._private = "jobs.example.com", True
-    p._offer_sign_in(Context(), "jobs.example.com", watch)
+    p._offer_sign_in(Context(), "jobs.example.com", run)  # no sign-in happened
+    run.signed_in_on, run.private_entered = "jobs.example.com", True
+    p._offer_sign_in(Context(), "jobs.example.com", run)
     assert not path.exists() and not window.asked
-    watch.runner._private = False
+    run.private_entered = False
     window.replies = [("Save your sign-in", False)]
-    p._offer_sign_in(Context(), "jobs.example.com", watch)
+    p._offer_sign_in(Context(), "jobs.example.com", run)
     assert not path.exists()
     window.replies = [("Save your sign-in", True)]
-    p._offer_sign_in(Context(), "jobs.example.com", watch)
+    p._offer_sign_in(Context(), "jobs.example.com", run)
     assert path.exists() and app_main.signins.load("jobs.example.com")
     p.announcer.close()
 

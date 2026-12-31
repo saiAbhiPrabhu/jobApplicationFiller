@@ -30,7 +30,7 @@ from app.models.registry import default_provider, get_adapter
 from app.prompts import Question, ask_valid, ask_yes_no
 from app.reader import install
 from app.receipt import delete_run
-from app.runner import Commands, Runner
+from app.runner import Commands, Runner, kill_switch
 from app.storage import StorageError, SubmissionLog
 from app.user_profile import InputError, Profile, clean_choice, clean_job_url
 from app.voice import Recognizer, Recorder, VoiceInput
@@ -132,34 +132,17 @@ class AppCommands(Commands):
         self.detail = ""
 
 
-class _Watch:
-    """The window as the runner sees it, noting that the user signed in during this run."""
-
-    def __init__(self, window):
-        self._window, self.runner, self.signed_in_on = window, None, None
-
-    def __getattr__(self, name):
-        return getattr(self._window, name)
-
-    def ask(self, question, error=""):
-        answer = self._window.ask(question, error)
-        # shortcut: told apart by the hand-over's wording; use a runner attribute once it has one
-        if question.kind == "handoff" and "sign in" in question.text and answer.action == "done":
-            self.signed_in_on = urlsplit(self.runner.page.url).hostname
-        return answer
-
-
 class _CurrentPage:
     """For WindowSwitch: always the runner's page, which changes when it follows a new tab."""
 
-    def __init__(self, watch):
-        self._watch = watch
+    def __init__(self, app):
+        self._app = app
 
     def bring_to_front(self):
-        self._watch.runner.page.bring_to_front()
+        self._app.runner.page.bring_to_front()
 
     def title(self):
-        return self._watch.runner.page.title()
+        return self._app.runner.page.title()
 
 
 class Application:
@@ -397,12 +380,12 @@ class Application:
             try:
                 context = self._context(browser, host)
                 install(context)
-                watch = _Watch(self.window)
-                switch = (WindowSwitch(_CurrentPage(watch), self.window.GetHandle())
+                self.commands.kill = kill_switch(browser)
+                switch = (WindowSwitch(_CurrentPage(self), self.window.GetHandle())
                           if sys.platform == "win32" else None)
                 adapter = get_adapter(self.config) if read_key() else None
-                runner = watch.runner = self.runner = Runner(
-                    context.new_page(), url=url, profile=self.profile, config=self.config, prompt=watch,
+                runner = self.runner = Runner(
+                    context.new_page(), url=url, profile=self.profile, config=self.config, prompt=self.window,
                     announcer=self.announcer, log=SubmissionLog(self.data / "submissions.json"),
                     adapter=adapter, commands=self.commands, test_mode=self.practice, switch=switch,
                     voice=self.voice, receipts=self.receipts)
@@ -412,8 +395,9 @@ class Application:
                     self.announcer.stop_working()
                     if runner.profile != self.profile:
                         self._save_profile(runner.profile)
-                self._offer_sign_in(context, host, watch)
+                self._offer_sign_in(context, host, runner)
             finally:
+                self.commands.kill = None
                 try:
                     browser.close()
                 except PlaywrightError:
@@ -436,9 +420,9 @@ class Application:
                 self.say("I couldn't use your saved sign-in, so you may need to sign in again.")
         return browser.new_context(accept_downloads=False)
 
-    def _offer_sign_in(self, context, host, watch):
+    def _offer_sign_in(self, context, host, runner):
         # not after a private number was typed, and only for the job link's own host
-        if watch.signed_in_on != host or getattr(watch.runner, "_private", True) or self.commands.stopped:
+        if runner.signed_in_on != host or runner.private_entered or self.commands.stopped:
             return
         if not ask_yes_no(self.window, f"Save your sign-in for {host} on this computer for next time?"):
             return
@@ -569,10 +553,6 @@ class Application:
 class _Window(AppWindow):
     def close_soon(self):
         wx.CallAfter(self.Close)
-
-    def _confirm_close(self) -> bool:
-        # the menu is a pending question too, and closing there stops no application
-        return not self.commands.busy or super()._confirm_close()
 
 
 def _quiet_hook(kind, *_):

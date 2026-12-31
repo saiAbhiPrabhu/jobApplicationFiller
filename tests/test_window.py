@@ -252,10 +252,18 @@ def test_closing_releases(app, frame, monkeypatch, how):
 def test_close_asks_first_and_no_keeps_the_window(app, frame, monkeypatch):
     asked = []
     monkeypatch.setattr(frame, "_confirm_close", lambda: asked.append(1) and False)
+    frame.run_active = True
     w = ask(app, frame, yes_no())
     frame.Close()
     pump(app)
     assert asked and frame and w.thread.is_alive()
+
+
+def test_close_with_no_run_asks_nothing(app, frame, monkeypatch):
+    monkeypatch.setattr(frame, "_confirm_close", lambda: pytest.fail("asked"))
+    w = ask(app, frame, yes_no())
+    frame.Close()
+    assert w.get(app).action == "stop"
 
 
 def test_ask_on_main_thread_is_refused(frame):

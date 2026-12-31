@@ -281,3 +281,33 @@ def test_eligibility_needs_the_same_question(label, expected):
 ])
 def test_a_degree_never_becomes_a_different_one(value, options, expected):
     assert resolve_option(value, options) == expected
+
+
+@pytest.mark.parametrize("section,label,index,key", [
+    ("Work experience 2", "Employer", 0, "work[1].employer"),
+    ("Work experience #1", "Job title", 1, "work[0].title"),
+    ("Work experience", "Employer 2", 0, "work[1].employer"),
+    ("Work experience 2", "Employer 2", 0, "work[1].employer"),
+    ("Work experience (last 5 years)", "Employer", 0, "work[0].employer"),
+    ("Work experience 2", "Employer 1", 0, None),
+    ("Work experience 1", "Employer 2", 0, None),
+    ("Work experience 2", "Current company", 0, None),
+    ("Job preferences", "Location", 0, None),
+    ("Job alerts", "Start date", 0, None),
+    ("Desired job", "Title", 0, None),
+    ("Desired job", "Company", 0, None),
+    ("Job preferences", "Email", 0, "contact.email"),
+    ("Next of kin", "First name", 0, None),
+    ("Beneficiary", "Last name", 0, None),
+    ("Dependant details", "First name", 0, None),
+    ("", "Family name", 0, "contact.last_name"),
+])
+def test_rule_entry_numbers_wishes_and_other_people(section, label, index, key):
+    got = match_by_rule(fld(label, section=section, section_index=index), PROFILE)
+    assert (got and got.profile_key) == key
+
+
+def test_model_cannot_put_history_into_preferences():
+    f = fld("Where", fid="w", section="Job preferences")
+    out, _ = run([f], [[m("w", "work[0].employer")]])
+    assert out.matches == {} and out.ask == ["w"]

@@ -269,3 +269,11 @@ def test_only_the_verifier_can_say_verified():
     bad = [p.name for p in (ROOT / "app").rglob("*.py")
            if p.name != "verifier.py" and builds_verified(p.read_text(encoding="utf-8"))]
     assert bad == []
+
+
+def test_hidden_value_is_read_but_a_password_box_never(page):
+    from app.verifier import value_now
+    page.set_content("""<label for=a>Name</label><input id=a value=Maya><label for=b>Code</label><input id=b>""")
+    name, code = field(page, "Name"), field(page, "Code")
+    page.evaluate("() => { a.hidden = true; b.type = 'password'; b.value = 'made-up'; }")
+    assert value_now(page, name) == "Maya" and value_now(page, code) is None

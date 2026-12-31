@@ -9,7 +9,7 @@ from playwright.sync_api import Error as PlaywrightError
 from app.filler import checked_wanted, date_order, date_parts
 from app.matcher import resolve_option
 from app.reader import (
-    _LIB, FieldGone, PageInfo, confirmation_info, find, page_changed, read_fields, read_page, wait_settled,
+    _LIB, _POSTAL, _VALUE, FieldGone, PageInfo, _scan, confirmation_info, find, page_changed, read_fields, read_page, wait_settled,
 )
 from app.schemas import Result, Sensitivity
 
@@ -59,6 +59,30 @@ def user_enters_state(page, field) -> tuple[bool, bool]:
     except PlaywrightError:
         raise FieldGone(f"field {field.field_id} not found") from None
     return filled, error
+
+
+# wording that may mean an application arrived; deliberately wide
+_RECEIVED = re.compile(r"thank(s| you)|received|submitted|\bsent\b|confirmation|we( wi|['’])ll be in touch", re.I)
+PRIVATE_NOW = "a private number"
+
+
+def received_lines(page) -> set[str]:
+    """Lines that may say something was received. Only for comparing: never say or store them."""
+    return {t for _, d in _scan(page) for t in d["lines"] + d["alerts"] if _RECEIVED.search(t)}
+
+
+def value_now(page, field) -> str | None:
+    """What a control holds, hidden or not. None when it can't be read. Never for user_enters."""
+    try:
+        loc = find(page, field)
+        if loc.first.evaluate("e => e.type === 'password'", timeout=_MS):
+            return None
+        got = loc.evaluate_all(_VALUE, bool(_POSTAL.search(field.label)))
+    except (PlaywrightError, FieldGone):
+        return None
+    if got is None:
+        return None
+    return PRIVATE_NOW if got.get("private") else got["value"]
 
 
 def _squash(s):
@@ -128,8 +152,9 @@ def verify_field(page, field, intended, *, timeout=5.0, attempts=1, answered_by=
         if should_stop():
             return result("could_not_confirm")
         fields, _ = read_fields(page, field.page_id)
-        same = [f for f in fields if (f.frame_path, f.locator, f.kind, f.label)
-                == (field.frame_path, field.locator, field.kind, field.label)]
+        # digits are left out: a label may hold a character counter
+        who = lambda f: (f.frame_path, f.locator, f.kind, re.sub(r"\d+", "", f.label))
+        same = [f for f in fields if who(f) == who(field)]
         if len(same) != 1 or same[0].sensitivity == Sensitivity.USER_ENTERS:
             return result("could_not_confirm", "control_gone")
         loc = find(page, same[0])
@@ -191,11 +216,12 @@ def verify_advance(page, before, page_id, *, timeout=30.0,
                 return result("could_not_confirm")
             if _errors(now) - _errors(before):
                 return result("failed", "errors_shown")
-            # a page read in mid-navigation comes back empty, which is not a new step
-            if (now.fields or now.controls or now.heading) and page_changed(before, now):
-                return result("verified", "new_step")
             quiet_since = quiet_since or time.monotonic()
-            if time.monotonic() - quiet_since >= _NOTHING_HAPPENED:
+            waited = time.monotonic() - quiet_since >= _NOTHING_HAPPENED
+            # a page read in mid-navigation comes back empty, and a bare heading may be a loading page
+            if (now.fields or now.controls or now.heading and waited) and page_changed(before, now):
+                return result("verified", "new_step")
+            if waited:
                 # errors left over from an earlier try count only once nothing else happens
                 return result("failed", "errors_shown") if _errors(now) else result("could_not_confirm")
             page.wait_for_timeout(200)

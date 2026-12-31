@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -504,8 +505,9 @@ def test_both_next_and_submit_are_asked_about(page, srv, tmp_path, pick):
     if pick == "Submit button":
         assert run.state.state == State.SUBMITTED and asked(prompt, "Submit to") == 1 and len(sent(srv)) == 1
     else:
-        assert run.state.state == State.STOPPED and sent(srv) == [] and asked(prompt, "Submit to") == 0
-        assert asked(prompt, "Continue to step") == 1
+        # a page with nothing on it after Next may be a confirmation, so it is recorded as unclear
+        assert run.state.state == State.SUBMIT_UNCLEAR and sent(srv) == [] and asked(prompt, "Submit to") == 0
+        assert asked(prompt, "Continue to step") == 1 and run.log.find(url)["status"] == "submit_pressed"
 
 
 # ---- errors, cap, Skip, press failure, commands, receipts ----
@@ -660,3 +662,131 @@ def test_guessed_label_is_used_only_after_a_yes(page, srv, tmp_path):
     run = Run(page, url, tmp_path, prompt, adapter=adapter, config=Config(drafting=True))
     assert run().state == State.SUBMITTED, run.history
     assert sent(srv)[0]["fields"] == {"q": "Blue"} and asked(prompt, "My guess") == 1
+
+
+# ---- private fields outside the private hand-over ----
+
+def test_go_to_field_on_a_private_field_runs_the_private_hand_over(page, srv, tmp_path, caplog, capsys):
+    url = small(page, srv, PRIVATE % "", "go.onclick = () => send({});")
+    commands = Commands()
+    prompt = replies([("Do you want to continue?", lambda: commands.go_to_field() or True),
+                      ("go to the field?", "Go to field"), ("Use headphones", "Continue"),
+                      ("Type your", handoff(lambda: page.keyboard.type(SSN)))])
+    run = Run(page, url, tmp_path, prompt, commands=commands)
+    assert run().state == State.SUBMITTED and run.runner.private_entered, run.history
+    assert asked(prompt, "go to the field?") == 1 and asked(prompt, "You are at the field") == 0
+    no_leak(run, tmp_path, caplog, capsys)
+
+
+def test_browser_hand_over_on_a_private_page_reads_only_two_facts(page, srv, tmp_path, caplog, capsys):
+    url = small(page, srv, PRIVATE % "", "s.onchange = () => alert('Got ' + s.value.split('').join(' '));"
+                                         "go.onclick = () => send({});")
+    prompt = replies([("go to the field?", "Go to field"), ("Use headphones", "Continue"),
+                      ("Type your", handoff(lambda: page.keyboard.type(SSN))),
+                      ("Submit to", each(False, True)), ("What next?", BROWSER),
+                      ("Do what you need", handoff(lambda: page.fill("#s", SSN[::-1]),
+                                                   lambda: page.fill("#s", SSN))),
+                      ("Did you press Submit", False)])
+    run = Run(page, url, tmp_path, prompt)
+    assert run().state == State.SUBMITTED, run.history
+    record = next(iter(run.runner._done.values()))
+    assert (record["status"], record["value"]) == ("confirmed_by_user", None)
+    assert not run.heard("Got ")
+    no_leak(run, tmp_path, caplog, capsys)
+
+
+# ---- the moment of pressing ----
+
+def test_change_answer_after_the_yes_blocks_that_press_only(page, srv, tmp_path):
+    commands = Commands()
+    prompt = replies([("Submit to", each(lambda: threading.Timer(0.15, commands.change_answer).start() or True,
+                                         True)), ("Which answer", "Change nothing"), NICK, NEXT])
+    run = Run(page, two(page, srv), tmp_path, prompt, commands=commands)
+    assert run().state == State.SUBMITTED and len(sent(srv)) == 1, run.history
+    assert asked(prompt, "Submit to") == 2
+
+
+HIDDEN = """<form onsubmit="return false"><p>Step <span id=s>1</span> of 2</p><div id=one>
+<label for=first_name>First name</label><input id=first_name>
+<label for=c>Colour</label><select id=c><option value=''>Pick</option><option value=r>Red</option></select>
+<fieldset><legend>Size</legend><label><input type=radio name=z value=s>Small</label>
+<label><input type=radio name=z value=l>Large</label></fieldset>
+<label><input type=checkbox id=k>Send me news</label>
+<button type=button id=next>Next</button></div>
+<div id=two hidden><label for=n>Nickname</label><input id=n><button type=button id=go>Submit</button></div></form>"""
+HIDDEN_JS = """next.onclick = () => { one.hidden = true; two.hidden = false; s.textContent = '2'; };
+go.onclick = () => send({first_name: val('first_name')});"""
+HIDDEN_TABLE = [NEXT, NICK, ("Colour", "Red"), ("Size", "Large"), ("Send me news", "yes")]
+
+
+def test_unchanged_hidden_steps_do_not_block(page, srv, tmp_path):
+    prompt = replies(HIDDEN_TABLE)
+    run = Run(page, small(page, srv, HIDDEN, HIDDEN_JS), tmp_path, prompt)
+    assert run().state == State.SUBMITTED and len(sent(srv)) == 1, run.history
+    assert asked(prompt, "Submit to") == 1 and not run.heard("on an earlier page changed")
+
+
+def test_a_changed_hidden_value_can_be_sent_after_the_browser_and_a_new_yes(page, srv, tmp_path):
+    def change():
+        page.evaluate("first_name.value = 'Robin'")
+        return True
+
+    prompt = replies([("Submit to", each(change, True)), ("What next?", BROWSER), ("Do what you need", DONE),
+                      ("Did you press Submit", False), *HIDDEN_TABLE])
+    run = Run(page, small(page, srv, HIDDEN, HIDDEN_JS), tmp_path, prompt)
+    assert run().state == State.SUBMITTED, run.history
+    assert run.heard("First name on an earlier page changed") and run.heard("It now says Robin.")
+    assert asked(prompt, "Submit to") == 2 and sent(srv)[0]["fields"] == {"first_name": "Robin"}
+
+
+def test_a_field_key_ignores_a_counter_but_not_a_replaced_field():
+    from app.schemas import Field
+
+    def key(label, kind="text"):
+        return module._key(1, Field(field_id="f", page_id="p1", label=label, kind=kind, locator="#a"))
+
+    assert key("Tool (0/50)") == key("Tool (12/50)")
+    assert key("Tool") != key("City") and key("Tool") != key("Tool", "checkbox")
+
+
+# ---- Stop ----
+
+def test_stop_speaks_at_once_and_only_once(page, srv, tmp_path):
+    commands = Commands()
+    at_once = []
+
+    def stop():
+        commands.stop()
+        at_once.append(run.history[-1])
+        return True
+
+    run = Run(page, two(page, srv), tmp_path, replies([("Do you want to continue?", stop)]), commands=commands)
+    assert run().state == State.STOPPED
+    assert at_once == ["Stopped."] and run.history.count("Stopped.") == 1
+
+
+def test_stop_closes_a_browser_held_by_a_page_script(browser, srv, tmp_path):
+    srv.reset()  # normally done by the page fixture
+    own = browser.browser_type.launch()  # it gets killed, so not the shared one
+    page = own.new_context().new_page()
+    commands = Commands()
+    commands.kill = module.kill_switch(own)
+    assert commands.kill
+    url = small(page, srv, "<form onsubmit='return false'><label for=first_name>First name</label>"
+                           "<input id=first_name><button type=button>Submit</button></form>",
+                "first_name.oninput = () => { while (true); };")
+    stopped = []
+
+    def yes():
+        threading.Timer(1, lambda: (stopped.append(time.monotonic()), commands.stop())).start()
+        return True
+
+    run = Run(page, url, tmp_path, replies([("Do you want to continue?", yes)]), commands=commands)
+    assert run().state == State.STOPPED and sent(srv) == []
+    assert time.monotonic() - stopped[0] < 8 and run.heard("Stopped.")
+
+
+def test_a_finished_sign_in_is_noted(page, srv, tmp_path):
+    run = form_h(page, srv, tmp_path, "sign_in",
+                 [("needs you to sign in", handoff(lambda: h_sign_in(page)))])
+    assert run.runner.signed_in_on == "127.0.0.1" and not run.runner.private_entered

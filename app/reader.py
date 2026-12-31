@@ -75,6 +75,12 @@ const T = s => {
     ? m : "[number hidden]");
 };
 const esc = s => s.replace(/["\\]/g, "\\$&");
+// a list's "Select..." line: no answer. "Select Medical" is one.
+const PH = s => {
+  const c = C(s), bare = c.replace(/^[\s\-–—_.…:*<\[(]+|[\s\-–—_.…:*>\])]+$/g, "");
+  return !bare || /^(please )?((select|choose)|(select|choose|pick) (one|option|here|below|from( the)? list|(an?|one|your|the) .{0,30}))$/i.test(bare)
+    || /^please (select|choose)\b/i.test(bare) || bare !== c && /^(select|choose)\b/i.test(bare);
+};
 const parentOf = n => n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentElement;
 const SKIP = /^(input|select|textarea|button|script|style)$/i;
 const ERR = ".error,.err,.field-error,.invalid-feedback,[role=alert],[class*=error]";
@@ -437,6 +443,7 @@ function emptyOf(g) {
   if (g.k === "radio") return !g.els.some(e => e.checked);
   if (g.k === "checkbox" && el.localName === "input") return !el.checked;
   if (g.k === "file") return !(el.files && el.files.length);
+  if (el.localName === "select") return el.value === "" || [...el.selectedOptions].every(o => PH(o.label || o.text));
   if ("value" in el && el.localName !== "div") return el.value === "";
   return customValue(el) === "";
 }
@@ -449,7 +456,8 @@ const result = entries.map(g => {
   const nb = gl ? gl.label + " " + nb0 : nb0;  // legend text helps classify split boxes
   const L = isG ? groupLabel(g.els, nb) : labelInfo(el, nb);
   let options = [];
-  if (g.k === "select") options = [...el.options].slice(0, 500).map(o => T(o.label || o.text)).filter(Boolean);
+  if (g.k === "select")
+    options = [...el.options].slice(0, 500).map(o => T(o.label || o.text)).filter(o => o && !PH(o));
   else if (isG) options = g.els.map(r => labelInfo(r, "").label || T(r.value));
   else if (g.k === "combobox") options = comboOptions(el);
   const locator = isG
@@ -505,7 +513,7 @@ const el = els[0];
 let value;
 if (el.type === "radio") { const c = els.find(e => e.checked); value = c ? (labelInfo(c, "").label || c.value) : ""; }
 else if (el.type === "checkbox") value = el.checked ? "checked" : "unchecked";
-else if (el.localName === "select") value = [...el.selectedOptions].map(o => C(o.label || o.text)).join(", ");
+else if (el.localName === "select") value = [...el.selectedOptions].map(o => C(o.label || o.text)).filter(o => !PH(o)).join(", ");
 else if (el.type === "file") value = [...el.files].map(f => f.name).join(", ");
 else if ("value" in el) value = el.value;
 else value = customValue(el);
@@ -750,8 +758,11 @@ const alerts = vis("[role=alert],[aria-live=assertive],.alert-danger,.alert-erro
     && !(e.id && all.some(c => c.matches(CTRL) && (c.getAttribute("aria-describedby") || "").split(/\s+/).includes(e.id))))
   .map(e => T(shown(e))).filter(Boolean);
 const modal = vis(DIALOG).find(d => d.matches("dialog:modal,[aria-modal=true],[role=alertdialog]"));
+// error boxes are left out of `lines`, but they deny a confirmation
+const problems = vis("[class*=error i]").filter(e => !/^(html|body|main|form)$/.test(e.localName) && !e.querySelector(CTRL))
+  .map(e => T(shown(e))).filter(Boolean);
 return {
-  lines, controls, alerts,
+  lines, controls, alerts, problems,
   h1: h1 ? textOf(h1) : "", heading: sub ? textOf(sub) : "",
   progress: progress ? T(shown(progress)) || "progress " + (progress.getAttribute("aria-valuenow") || progress.getAttribute("value") || "") : "",
   bars, valueTexts,
@@ -767,14 +778,37 @@ return {
 
 _NAME_OF = "el => {" + _LIB + _NAMES + "return [shown(el), accName(el)];}"
 
-_CAPTCHA_TEXT = re.compile(r"not a robot|(confirm|verify) (that )?you( a|['’])re (a )?human|\bcaptcha challenge\b", re.I)
+_CAPTCHA_TEXT = re.compile(r"not a robot|(confirm|verify) (that )?you( a|['’])re (a )?human|\bcaptcha\b", re.I)
+_DONE = r"(?:successfully )?(?:received|submitted|sent)(?: successfully)?\b"
+# each one says that THIS application arrived
 _CONFIRMED = re.compile(
-    r"application (has been |was )?(successfully )?(received|submitted)|thank(s| you) for (applying|your application)"
-    r"|confirmation (number|code|#)", re.I)
+    r"(?:^|[:!–—-] *|\b(?:your|this|the) )(?:job )?application(?: (?:for|to) [^.!?]{1,80}?)?"
+    r"(?: has been| was| has)? " + _DONE +
+    r"|\bwe(?:['’]ve| have)? (?:successfully )?received your (?:job )?application\b"
+    r"|\byou(?:['’]ve| have)? successfully (?:applied\b|submitted your application\b)"
+    r"|\bthank(?:s| you)(?:, [\w'’-]+,?)? for (?:applying\b|(?:submitting )?your (?:job )?application\b(?! (?:interest|process)))"
+    r"|\bapplication status ?: ?(?:submitted|received)\b"
+    r"|\bconfirmation (?:number|code|id|no\.|#)\s*(?:is\b)?\s*[:#]?\s*(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{2,}", re.I)
+# before or inside the claim: a promise or a condition. After it: only a denial.
 _NOT_CONFIRMED = re.compile(r"\b(no|not|never|unable|fail\w*|error|will|once|after|when|before|until|if)\b|n['’]t\b", re.I)
+_DENIED = re.compile(r"\b(not|unable|fail\w*|error)\b|n['’]t\b", re.I)
+# the page reports that the send did not work
+_FAILED = re.compile(
+    r"^error\b|\berror [45]\d\d\b|\bnothing (was|has been) (saved|submitted|sent)\b|\bsomething went wrong\b"
+    r"|\bsubmission (has )?failed\b|^not submitted\b"
+    r"|\b(application|form|submission|it) (was|has|is|could)( not|n['’]t)( be| been)? (saved|submitted|sent|received)\b", re.I)
+_ALERT_FAILED = re.compile(
+    r"\berrors?\b|\bfail\w*|\bwent wrong\b|\btry again\b|\bunable\b|(\bnot|n['’]t)( be| been)? (saved|submitted|sent|received)\b", re.I)
+# a box that is no part of an application
+_SIDE_BOX = re.compile(r"\bsearch\b|\bkeywords?\b|newsletter|subscribe|job alerts?|mailing list|talent (community|network)", re.I)
+_SIGN_UP = re.compile(r"subscribe|sign ?up|notify|newsletter|alerts?\b", re.I)
+# a button or link that leads to other jobs, not onward in this application
+_ELSEWHERE = re.compile(r"\b(another|other|more|similar|jobs|careers|home|website|site|search)\b", re.I)
 _NUMBER = re.compile(
     r"(?:confirmation|reference)\s*(?:number|code|id|no\.|#)?\s*(?:is\b)?\s*[:#]?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{2,})", re.I)
 _STEP = re.compile(r"\bstep\s+(\d+)\s+of\s+(\d+)\b", re.I)
+# a line that is nothing but a step indicator, with an optional short title
+_INDICATOR = re.compile(r"^\W{0,2}step\s+\d+\s+of\s+\d+\s*(\)|[:|–—-]\s*[^.!?]{0,60})?\.?$", re.I)
 # Buttons that are plainly not a forward step. Next and Submit words are checked first.
 _OTHER = re.compile(
     r"^(back|previous|prev|go back|cancel|clear|reset|close|dismiss|help|menu|search|show|hide"
@@ -797,19 +831,38 @@ def _scan(page):
 
 
 def _confirmation(lines):
-    sentences = [s for line in lines for s in re.split(r"(?<=[.!?])\s+", line) if not _NOT_CONFIRMED.search(s)]
-    hits = [s for s in sentences if _CONFIRMED.search(s)]
+    sentences = [s for line in lines for s in re.split(r"(?<=[.!?])\s+", line)]
+    hits = [s for s in sentences if not s.rstrip().endswith("?") and (m := _CONFIRMED.search(s))
+            and not _NOT_CONFIRMED.search(s[:m.end()]) and not _DENIED.search(s[m.end():])]
     if not hits:
         return False, "", ""
-    number = _NUMBER.search("\n".join(sentences))
+    number = _NUMBER.search("\n".join(s for s in sentences if not _NOT_CONFIRMED.search(s)))
     return True, " ".join(hits)[:200], number[1] if number else ""
 
 
 def confirmation_info(page):
     """(clear confirmation shown, short text, confirmation number or "")."""
-    if any(items for _, _, items in _meta(page)[0]):
-        return False, "", ""  # a form is still open
-    return _confirmation([line for _, d in _scan(page) for line in d["lines"]])
+    no = False, "", ""
+    data = _scan(page)
+    found = _confirmation([line for _, d in data for line in d["lines"]])
+    if not found[0] or any(
+            d["password"] or d["captcha"]
+            or any(_FAILED.search(t) for t in d["lines"] + d["problems"])
+            or any(_ALERT_FAILED.search(t) for t in d["alerts"]) for _, d in data):
+        return no
+    raw = [(path, c) for path, d in data for c in d["controls"]]
+    signs_up = any(_SIGN_UP.search(t) for _, c in raw for t in _words(c))
+    for _, _, items in _meta(page)[0]:  # any other box means a form is still open
+        for it in items:
+            about = f"{it['label']} {it['section']} {it['nearby']} {it['help_text']}"
+            if not (it["type"] == "search" or _SIDE_BOX.search(about)
+                    or (signs_up and re.search(r"e-?mail", it["label"], re.I))):
+                return no
+    for (_, c), role in zip(raw, _roles(raw, page_type="step", has_fields=False)):
+        if role in ("next", "submit", "start") and not c["disabled"] \
+                and not any(_ELSEWHERE.search(t) for t in _words(c)):
+            return no
+    return found
 
 
 def _words(c):
@@ -852,26 +905,27 @@ def read_page(page, page_id):
     raw = [(path, c) for path, d in data for c in d["controls"]]
     job = next((d["h1"] for _, d in data if d["h1"]), "")
     heading = next((d["heading"] for _, d in data if d["heading"]), job)
-    # every "step N of M" counts: help text must not be able to hide the last step
-    steps = [m for line in lines + [t for _, d in data for t in d["valueTexts"]] for m in _STEP.finditer(line)]
-    pairs = [(int(m[1]), int(m[2])) for m in steps]
-    last = next((i for i, (n, m) in enumerate(pairs) if n >= m), None)
-    is_last = last is not None or any(n >= m > 0 for _, d in data for n, m in d["bars"])
+    # every "step N of M" may make things stricter; only an indicator may make a page a step
+    values = [t for _, d in data for t in d["valueTexts"]]
+    pairs = [(int(m[1]), int(m[2])) for line in lines + values for m in _STEP.finditer(line)]
+    marks = [m for line in [x for x in lines if _INDICATOR.match(x)] + values for m in _STEP.finditer(line)]
+    is_last = any(n >= m for n, m in pairs) or any(n >= m > 0 for _, d in data for n, m in d["bars"])
     conflict = not is_last and len(set(pairs)) > 1
-    chosen = 0 if last is None else last
-    match = steps[chosen] if steps else None
+    match = next((m for m in marks if int(m[1]) >= int(m[2])), marks[0] if marks else None)
     progress = next((d["progress"] for _, d in data if d["progress"]), "")
     step_text = match[0] if match else progress
-    step, total = pairs[chosen] if pairs else (None, None)
+    step, total = (int(match[1]), int(match[2])) if match else (None, None)
 
-    captcha = any(d["captcha"] for _, d in data) or any(
-        _CAPTCHA_TEXT.search(t) for t in lines + [f.label for f in fields])
     early = _roles(raw, page_type="step", has_fields=bool(fields))
     has_next = "next" in early
     has_submit = "submit" in early or "uncertain" in early
+    # a sentence about robot checks counts only when there is nothing else to do on the page
+    captcha = any(d["captcha"] for _, d in data) or any(_CAPTCHA_TEXT.search(f.label) for f in fields) or (
+        not any(not f.disabled for f in fields) and not {"next", "submit", "start"} & set(early)
+        and not _confirmation(lines)[0] and any(_CAPTCHA_TEXT.search(t) for t in lines))
     if captcha or any(d["password"] for _, d in data):
         page_type = "sign_in"
-    elif not fields and _confirmation(lines)[0]:
+    elif _confirmation(lines)[0] and confirmation_info(page)[0]:
         page_type = "confirmation"
     elif re.search(r"\breview\b", f"{heading} {step_text}", re.I) or (
             not fields and has_submit and any(d["answers"] for _, d in data)):

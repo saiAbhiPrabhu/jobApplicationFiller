@@ -592,9 +592,9 @@ class AppWindow(wx.Frame):
             return dialog.ShowModal() == wx.ID_YES
 
     def _on_close(self, event):
-        active = self.run_active or self._pending is not None
         self._cancel_countdown()  # before the dialog, or the timer would submit behind it
-        if active and event.CanVeto() and not self._confirm_close():
+        # not `_pending`: a menu question is open with no application to lose
+        if self.run_active and event.CanVeto() and not self._confirm_close():
             event.Veto()
             return
         running = self.run_active or self._pending is not None

@@ -68,8 +68,15 @@ _SPONSOR = re.compile(r"\bsponsor(ship)?\b")
 _NOT_SAME = re.compile(r"\b(not|without|unless|unable|any employer|permanent(ly)?|citizen\w*|currently)\b")
 # these ask about someone else, so the applicant's own details never fit
 _OTHER_PERSON = re.compile(
-    r"\b(referen\w*|referr\w*|emergency|manager|supervisor|recruiter|spouse|partner|parent|guardian|dependents?|relative|recommend\w*)\b"
+    r"\b(referen\w*|referr\w*|emergency|manager|supervisor|recruiter|spouse|partner|parents?|guardians?|depend[ae]nts?"
+    r"|relatives?|recommend\w*|kin|beneficiar\w*|mother|father|sibling|child(ren)?|family member)\b"
 )
+# sections about the job wanted, not the jobs held
+_WANTED = re.compile(r"\b(preferences?|alerts?|desired|interests?|ideal|looking for|availability)\b")
+# "Work experience 2", "Employer 2", "Job 2 details"
+_ENTRY_NUMBER = re.compile(
+    r"\b(?:experience|employment|employer|job|position|history|education|school|university|degree)"
+    r" (?:entry |number |no )?(\d{1,2})\b|\b(\d{1,2})$")
 _US = {"united states", "united states of america", "usa", "u s a", "u s", "us"}
 
 
@@ -100,6 +107,19 @@ def _about_other_person(field: Field) -> bool:
     return bool(_OTHER_PERSON.search(_n(f"{field.section} {field.label}")))
 
 
+def _entry_numbers(field: Field) -> set[int]:
+    return {int(m[1] or m[2]) for t in (field.section, field.label) if (m := _ENTRY_NUMBER.search(_n(t)))}
+
+
+def _not_history(field: Field, key: str) -> bool:
+    """A work or education value does not belong here: a wish list, or numbers that disagree."""
+    if not key.startswith(("work[", "education[")):
+        return False
+    numbers = _entry_numbers(field)
+    wanted = _WANTED.search(_n(field.section))
+    return bool(wanted) or len(numbers) > 1 or bool(numbers) and f"[{min(numbers) - 1}]" not in key
+
+
 def _key_for(field: Field, profile: Profile) -> str | None:
     label = _n(field.label)
     if field.autocomplete.strip() and (k := _AUTOCOMPLETE.get(field.autocomplete.lower().split()[-1])):
@@ -111,7 +131,11 @@ def _key_for(field: Field, profile: Profile) -> str | None:
     sect = _n(field.section)
     name, index = label, field.section_index
     if numbered := re.fullmatch(r"(.+?) (\d+)", label):  # "Employer 2" under one heading
-        name, index = numbered[1], int(numbered[2]) - 1
+        name = numbered[1]
+    if numbers := _entry_numbers(field):
+        if len(numbers) > 1 or 0 in numbers:
+            return None
+        index = numbers.pop() - 1
     if re.search(r"work|employ|experience|job", sect) and (a := _first(_WORK, name)):
         return f"work[{index}].{a}"
     if re.search(r"educat|school|universit|degree", sect) and (a := _first(_EDU, name)):
@@ -128,7 +152,7 @@ def match_by_rule(field: Field, profile: Profile) -> Match | None:
     if field.sensitivity != NORMAL or _about_other_person(field):
         return None
     key = _key_for(field, profile)
-    if key is None:
+    if key is None or _not_history(field, key):
         return None
     try:
         if get_value(profile, key) is None:  # nothing saved: the user is asked
@@ -246,7 +270,7 @@ def match_page(fields, profile: Profile, adapter, *, confidence: float, spent: D
         f = next(f for f in todo if f.field_id == m.field_id)
         if raise_sensitivity(f.sensitivity, m.suggested_sensitivity) != NORMAL:
             out.raised[f.field_id] = m.suggested_sensitivity
-        elif m.profile_key is not None and m.confidence >= confidence:
+        elif m.profile_key is not None and m.confidence >= confidence and not _not_history(f, m.profile_key):
             out.matches[f.field_id] = m
     out.ask += [f.field_id for f in todo if f.field_id not in out.matches]
     return out

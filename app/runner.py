@@ -5,6 +5,7 @@ Everything runs on the thread that owns `page`; only `Commands` is touched from 
 
 import os
 import re
+import signal
 import threading
 import time
 import uuid
@@ -29,7 +30,8 @@ from app.storage import StorageError
 from app.user_profile import (InputError, SavedAnswer, can_save_answer, check_resume, clean_email,
                               clean_job_url, clean_month, clean_phone, clean_required, get_value,
                               reject_forbidden)
-from app.verifier import user_enters_state, verify_advance, verify_field, verify_submission
+from app.verifier import (PRIVATE_NOW, received_lines, user_enters_state, value_now, verify_advance,
+                          verify_field, verify_submission)
 
 NORMAL, ENTERS = Sensitivity.NORMAL, Sensitivity.USER_ENTERS
 
@@ -42,7 +44,8 @@ _MOVES = {
     S.VERIFYING: {S.FILLING, S.REVIEWING, S.WAITING_FOR_USER},
     S.WAITING_FOR_USER: {S.READING, S.ADVANCING},
     S.USER_CONTROL: {S.READING},
-    S.ADVANCING: {S.READING, S.WAITING_FOR_USER},
+    # unclear: a Next that turned out to send
+    S.ADVANCING: {S.READING, S.WAITING_FOR_USER, S.SUBMIT_UNCLEAR},
     S.REVIEWING: {S.SUBMITTING, S.READING},
     S.SUBMITTING: {S.SUBMITTED, S.SUBMIT_UNCLEAR, S.READING},
     S.SUBMIT_UNCLEAR: {S.SUBMITTED, S.SUBMITTING},
@@ -83,6 +86,10 @@ class Commands:
         self.started = threading.Event()
         self.running = False  # set by the runner
         self.change = self.skipping = self.goto = self._in_browser = False
+        # for Stop: kill closes the browser when a page script holds the runner (see kill_switch)
+        self.kill = None
+        self.told_stop = False
+        self.runs, self.grace = 0, 0.0  # grace: how long a pressed Submit may still be checked
 
     def _tell(self, text):
         if self.announcer:
@@ -138,7 +145,23 @@ class Commands:
             self.pauses += self.paused
 
     def stop(self):
+        first = self.running and not self.stopped
         self.stopped = True
+        if not first:
+            return
+        self.told_stop = True
+        if self.announcer:
+            self.announcer.stop_speech()
+            self.announcer.say("Stopped. Submit was already pressed, so I am still checking the result."
+                               if self.grace else "Stopped.", urgent=True)
+        timer = threading.Timer(3 + self.grace, self._force, (self.runs,))
+        timer.daemon = True
+        timer.start()
+
+    def _force(self, run):
+        """A page script that never yields blocks every browser call; only killing the browser ends it."""
+        if self.running and self.runs == run and self.kill:
+            self.kill()
 
     def lock(self):
         with self._lock:
@@ -160,8 +183,37 @@ class _Reread(Exception):
     pass
 
 
+def _words(label):
+    """A label without digits, so a character counter in it changes nothing."""
+    return re.sub(r"\d+", "", label)
+
+
 def _key(page_no, f):
-    return f"{page_no} {f.frame_path} {f.locator} {f.label}"
+    return f"{page_no} {f.frame_path} {f.locator} {f.kind} {_words(f.label)}"
+
+
+def _shape(info):
+    return info.step_text, info.heading, [_words(f.label) for f in info.fields]
+
+
+def kill_switch(browser):
+    """For Commands.kill: ends this Chromium's process. Made on the browser's thread, safe to call
+    from any other. None when the process can't be found."""
+    try:
+        session = browser.new_browser_cdp_session()
+        processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
+        session.detach()
+        pid = next(p["id"] for p in processes if p["type"] == "browser")
+    except (PlaywrightError, KeyError, StopIteration):
+        return None
+
+    def kill():
+        try:
+            os.kill(pid, signal.SIGTERM)  # TerminateProcess on Windows
+        except OSError:
+            pass  # already gone
+
+    return kill
 
 
 class Runner:
@@ -175,7 +227,9 @@ class Runner:
         self.receipts = receipts  # folder for proof, or None
         self._receipt, self._receipt_failed = None, False
         self._it = None
-        self._private = False  # a private value has been in a page during this run
+        self.private_entered = False  # a private value may have been in a page during this run
+        self.signed_in_on = None  # host of the page after a finished sign-in hand-over
+        self._signing_in = False  # a password page has been in the user's hands
         self._unsafe = set()  # pages whose screenshot could show a repeated private value
         self._redo = {}  # key -> the record a changed answer replaces
         self._current = None  # the field last worked on
@@ -211,7 +265,8 @@ class Runner:
 
     def _from_page(self, text):
         """Interruption messages. A site can put the private value in a pop-up."""
-        self._say(text.split(" The page says: ")[0] if self._private else text)
+        hush = self.private_entered or self._signing_in
+        self._say(text.split(" The page says: ")[0] if hush else text)
 
     def _to_reading(self):
         if self.state.state in (S.FILLING, S.VERIFYING):
@@ -285,12 +340,28 @@ class Runner:
 
     def _handoff(self, text, before):
         """before: the page as last read. A different page afterwards gets new records."""
+        private = [f for f in before.fields if f.sensitivity == ENTERS]
+        if private:  # no pop-up text, page text or picture from here on
+            self.private_entered = True
+            self._unsafe.add(self._n)
         self._ask(Question(text=text, kind="handoff"))
         self._check()
+        for f in private:
+            key = _key(self._n, f)
+            try:
+                filled, error = user_enters_state(self.page, f)
+            except FieldGone:
+                continue
+            if filled and not error:
+                self._record(f, "confirmed_by_user", "user", None)
+            elif not filled and self._done.get(key, {}).get("status") != "skipped":
+                self._done.pop(key, None)
         self._new_page_if_changed(before)
+        if private:
+            self._unsafe.add(self._n)
 
     def _new_page_if_changed(self, before):
-        if self._read().fingerprint != before.fingerprint:
+        if _shape(self._read()) != _shape(before):
             self._n += 1
             self._tries = 0
 
@@ -311,7 +382,7 @@ class Runner:
     def _sensitive_entry(self, f, info):
         boxes = [x for x in self._boxes(f, info) if _key(self._n, x) not in self._done]
         self._user_control()
-        self._private = True
+        self.private_entered = True
         frame = self.page.main_frame
         for i in f.frame_path:
             frame = frame.child_frames[i]
@@ -385,10 +456,13 @@ class Runner:
             raise _Stop
         if info.page_type == "sign_in":
             self._user_control()
+            self._signing_in = True
             done = it.hand_over(info) == "done"
             self._check()
             if not done:
                 raise _Stop
+            if info.dialog != "captcha":
+                self.signed_in_on = urlsplit(self.page.url).hostname
             self._new_page_if_changed(info)
             raise _Reread
 
@@ -539,6 +613,8 @@ class Runner:
     # ----- start
 
     def run(self) -> RunState:
+        self.commands.runs += 1
+        self.commands.told_stop, self.commands.grace = False, 0.0
         self.commands.running = True
         try:
             self._start()
@@ -557,7 +633,7 @@ class Runner:
         except StorageError as e:
             self._end(f"{e} I am stopping.")
         except PlaywrightError:  # its text can hold page values, so it is dropped
-            self._end("The browser closed or stopped responding.")
+            self._end("Stopped." if self.commands.stopped else "The browser closed or stopped responding.")
         except Exception as e:  # only the type is said: the text could hold a value
             self._end(f"Something went wrong inside the app ({type(e).__name__}). I am stopping.")
         finally:
@@ -576,7 +652,8 @@ class Runner:
             return
         if self.state.state not in (S.STOPPED, S.SUBMITTED, S.SUBMIT_UNCLEAR):
             self._move(S.STOPPED)
-        self._say(message)
+        if not (message == "Stopped." and self.commands.told_stop):  # Stop has said it already
+            self._say(message)
 
     def _start(self):
         try:
@@ -666,6 +743,14 @@ class Runner:
         if f is None:
             self._say("There is no field to go to on this page.")
             return
+        f = next((x for x in info.fields if _key(self._n, x) == _key(self._n, f)), f)
+        if f.sensitivity == ENTERS:  # only the guarded hand-over may put the user in a private box
+            for x in self._boxes(f, info):
+                key = _key(self._n, x)
+                if key in self._done:
+                    self._redo[key] = self._done.pop(key)
+            self._sensitive_entry(f, info)
+            return
         switched = self.switch.to_browser()
         try:
             find(self.page, f).first.focus(timeout=800)
@@ -710,7 +795,7 @@ class Runner:
         held = [store.pop(key, None) for store in (self._wanted, self._errors, self._redo)]
         if rec and not rec.get("typed"):
             del self._done[key]  # it is pending again, so the user is handed the field
-            self._private = True
+            self.private_entered = True
             self.profile = self.profile.model_copy(update={"saved_answers": [
                 a for a in self.profile.saved_answers if a.question != f.label]})
         if rec and not rec.get("typed") or any(held):
@@ -732,7 +817,8 @@ class Runner:
             if self._n == 1 and (not self.adapter or out.error or out.rules_only):
                 self._say("The model is not available, so I am using fixed rules only.")
             usable = sum(not f.disabled for f in info.fields)
-            self._say(messages.page_plan(info.step or self._n, info.total, info.heading, usable,
+            heading = "" if self._n in self._unsafe else info.heading  # it may repeat a private value
+            self._say(messages.page_plan(info.step or self._n, info.total, heading, usable,
                                          len(out.matches), usable - len(out.matches)))
             for region in info.closed_regions:
                 self._say(f"Part of this page cannot be read: {region}.")
@@ -903,15 +989,15 @@ class Runner:
         key = _key(self._n, f)
         now = None if f.sensitivity == ENTERS else self._now(f)  # a private field is never re-read
         if now and now.sensitivity == ENTERS:  # became private: the user is handed it instead
-            self._private = True
+            self.private_entered = True
             self._wanted.pop(key, None)
             return
         seen = now and now.current_value
         self._redo.pop(key, None)
         self._done[key] = {"page": self._n, "label": f.label or "Unlabeled field", "status": status,
                            "by": by, "value": value, "seen": seen, "required": f.required,
-                           "private": f.sensitivity != NORMAL, "source": self._match[key][0],
-                           "typed": f.sensitivity == ENTERS}
+                           "private": f.sensitivity != NORMAL, "source": self._match.get(key, (None,))[0],
+                           "typed": f.sensitivity == ENTERS, "field": f}
         self._note(f, key, status, by, value)
 
     @staticmethod
@@ -1083,11 +1169,21 @@ class Runner:
             return
         self._move(S.ADVANCING)
         token = self.gate.issue_advance(control.control_id, info.fingerprint, user_said_yes=True)
+
+        def before_click():
+            if self.commands.change:
+                raise PressError("not_approved")
+
         try:
             self._press(lambda: press(self.page, control, gate=self.gate, token=token,
-                                      fingerprint=info.fingerprint, should_stop=self.commands.should_stop))
+                                      fingerprint=info.fingerprint, before_click=before_click,
+                                      should_stop=self.commands.should_stop))
         except PressError as e:
             self._check()
+            if e.reason == "not_approved":
+                self._move(S.READING)
+                self._say("I did not press Next.")
+                return
             if e.reason != "click_unclear":
                 self._handoff("I couldn't press Next. Do that step in the browser, then press Done.", info)
                 return
@@ -1097,6 +1193,15 @@ class Runner:
                                        should_stop=lambda: self.commands.stopped)
         self.announcer.stop_working()
         after = self._blank(after)
+        if (not after.fields and not after.step_text and after.page_type not in ("sign_in", "confirmation")
+                and all(c.role == "other" for c in after.controls)):
+            self.log.mark_pressed(self.state.url, self.state.company, self.state.job_title)
+            self.state.submit_pressed = True
+            self._move(S.SUBMIT_UNCLEAR)
+            self._say("I pressed Next, and the page that came back has nothing to fill in or press. Your "
+                      "application may already have been sent. I can't confirm it, so I won't press anything "
+                      "again.", urgent=True)
+            return
         if result.status == "verified":
             if after.page_type == "sign_in":  # thrown out, not moved on
                 self._n += 1
@@ -1131,11 +1236,66 @@ class Runner:
             self._handoff("Correct it in the browser. The page may repeat the number on screen. "
                           "Then press Done.", info)
             return
-        self._say(messages.page_error(" ".join(dict.fromkeys(errors))) if errors
-                  else "I couldn't confirm that the page moved on.")
+        self._say(self._page_error(errors) if errors else "I couldn't confirm that the page moved on.")
         if self._tries >= 2:
             self._tries = 0
             self._handoff("The page still didn't move on. Fix it in the browser, then press Done.", info)
+
+    def _page_error(self, errors):
+        if self._n in self._unsafe:  # the text may repeat a private value
+            return "The page shows an error. Check it in the browser."
+        return messages.page_error(" ".join(dict.fromkeys(errors)))
+
+    def _changed_earlier(self):
+        """(key, record, value) for answers on earlier steps still in the page that no longer
+        hold what was approved. Private fields are never read."""
+        last = {}
+        for key, r in self._done.items():
+            last[tuple(r["field"].frame_path), r["field"].locator] = key, r
+        out = []
+        for key, r in last.values():
+            if r["page"] == self._n or r["typed"]:
+                continue
+            got = value_now(self.page, r["field"])
+            if got is not None and got not in (r["seen"], r["value"]):
+                out.append((key, r, got))
+        return out
+
+    def _resolve_changed(self, info, changed):
+        """Nothing is pressed. What the user leaves in the browser needs a new yes."""
+        for _, r, got in changed:
+            now = "" if r["private"] or r["field"].kind == "file" else f" It now says {got or 'nothing'}."
+            self._say(f"{r['label']} on an earlier page changed after you approved it.{now}", urgent=True)
+        self._what_next(info, "I did not press Submit.", submitting=True)
+        if self.state.state == S.SUBMITTED or self.state.submit_pressed:
+            return
+        for key, r, _ in changed:
+            got = value_now(self.page, r["field"])
+            if key in self._done and got is not None and got not in (r["seen"], r["value"]):
+                r.update(value=None if got == PRIVATE_NOW else got, seen=got,
+                         status="confirmed_by_user", by="user")
+                self._note(r["field"], key, r["status"], r["by"], r["value"])
+
+    def _still_filled(self, before, after):
+        """True when what was about to be sent is still in the form. A reset form proves nothing."""
+        held = {_key(self._n, f): f for f in after.fields}
+        checked = False
+        for f in before.fields:
+            key = _key(self._n, f)
+            if f.sensitivity == ENTERS:
+                if self._done.get(key, {}).get("status") in (None, "skipped"):
+                    continue
+                try:
+                    if not user_enters_state(self.page, f)[0]:
+                        return False
+                except FieldGone:
+                    return False
+            elif f.is_empty:
+                continue
+            elif key not in held or held[key].current_value != f.current_value:
+                return False
+            checked = True
+        return checked
 
     def _advanced(self):
         self.state.verified_pages = self.state.verified_pages + [self._n]
@@ -1194,6 +1354,20 @@ class Runner:
                 self._what_next(info, "I did not press Submit.", submitting=True)
             return
         now = self._read()
+        known = len(self.state.confirmed_domains)
+        if not self._it.check_domain():  # the target may have moved while the question was open
+            self._say("I am not sending it there, so I am stopping.")
+            raise _Stop
+        self._check()
+        if len(self.state.confirmed_domains) != known:
+            self._move(S.READING)
+            self._say("Where this form sends data changed after your yes, so I did not press Submit.")
+            return
+        if changed := self._changed_earlier():
+            self._move(S.READING)
+            self._resolve_changed(info, changed)
+            return
+        seen = received_lines(self.page)
         token = self.gate.issue_submit(control.control_id, info.fingerprint, answers, user_said_yes=True)
         self._move(S.SUBMITTING)
         earlier = None
@@ -1201,9 +1375,13 @@ class Runner:
         def before_click():
             if self.commands.should_stop() or self.commands.pauses != self._pauses:
                 raise PressError("stopped")
+            if (self.commands.change or self._changed_earlier()
+                    or self._it.form_targets(self.page) - set(self.state.confirmed_domains)):
+                raise PressError("not_approved")
             nonlocal earlier
             earlier = self.log.mark_pressed(self.state.url, self.state.company, self.state.job_title)
             self.state.submit_pressed = True
+            self.commands.grace = self.config.time_limits.submit_confirm_s
 
         try:
             with self._it.expect_dialog("confirm"):  # the user has just approved this press
@@ -1215,6 +1393,11 @@ class Runner:
             self._say("The page changed after you said yes, so I did not press Submit.")
             return
         except PressError as e:
+            if e.reason == "not_approved":
+                self._move(S.READING)
+                self._check()
+                self._say("I did not press Submit.")
+                return
             if e.reason != "click_unclear":
                 self._move(S.READING)
                 self._check()
@@ -1226,14 +1409,21 @@ class Runner:
             self.page, now, now.page_id, timeout=self.config.time_limits.submit_confirm_s)
         self.announcer.stop_working()
         after = self._blank(after)
+        self.commands.grace = 0.0
         if result.status == "verified":
             self._succeeded(after, text, number)
             return
+        received = received_lines(self.page) - seen
+        # a subscribe or search box on the page that came back is no step of the application
+        side_box = len(after.fields) <= 2 and any(
+            re.search(r"search|keyword|newsletter|subscri|job alert", t, re.I)
+            for t in [f.label for f in after.fields] + [c.visible_text for c in after.controls])
         if any(f.sensitivity == ENTERS for f in now.fields):
             self._unsafe.add(self._n)
         # a page-wide alert can mean "sent but unconfirmed", so only field errors reopen the form
         errors = {f.error_text for f in after.fields if f.error_text} - {f.error_text for f in now.fields}
-        if errors and not any(_MAYBE_SENT.search(e) for e in errors):
+        if (errors and not received and not any(_MAYBE_SENT.search(e) for e in errors)
+                and self._still_filled(now, after)):
             self.log.undo_press(self.state.url, earlier)
             self.state.submit_pressed = False
             for f in after.fields:
@@ -1242,8 +1432,8 @@ class Runner:
                     self._errors[key] = f.error_text
                     self._done.pop(key, None)
                     self._wanted.pop(key, None)
-            self._say(messages.page_error(" ".join(errors)))
-        elif "new_step" in result.evidence:
+            self._say(self._page_error(errors))
+        elif "new_step" in result.evidence and (control.role == "start" or not (received or side_box)):
             self.log.undo_press(self.state.url, earlier)
             self.state.submit_pressed = False
             self._advanced()

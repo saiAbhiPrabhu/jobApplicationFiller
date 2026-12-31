@@ -46,6 +46,15 @@ _BLOCKED = re.compile(
     r"access (to this (page|site) (has been )?)?denied|unusual traffic|(verify|confirm) (that )?you( a|['’])re (a )?human"
     r"|are you a robot|you (have been|are) blocked|request (was )?blocked|403 forbidden|pardon our interruption"
     r"|automated (queries|requests|access|traffic)", re.I)
+# A confirm() the user's Submit yes covers: about sending the application, and nothing else to agree to.
+_SENDING = re.compile(
+    r"\b(submit|send|finish|finali[sz]e|complete)(ting|ing)?( (your|the|this|my))?( job)?( application| form)?( now)?"
+    r"( for [^?.!]{1,60})?\s*[?.!]|\bapplication\b[^?.!]*\b(submit|submitted|send|sent)\b"
+    r"|^\s*are you sure( you (want|wish|would like) to (continue|proceed))?\s*\??\s*$", re.I)
+_MORE = re.compile(
+    r"shar|partner|third.?part|market|newsletter|subscri|alerts?\b|offers|promot|e-?mails? (me|you)|\bsms\b|text message"
+    r"|terms|conditions|polic|agree|consent|authori[sz]|allow|waive|background|talent|\bjoin\b|account|also"
+    r"|\bfees?\b|charg|\bpay|[$£€]|credit|sell|delet|remov|discard|eras|withdraw|cancel|leav|without|quit", re.I)
 # Buttons on a block page that lead nowhere new. Pressing them would be a retry or leaving.
 _NO_WAY = re.compile(r"^(back|go back|go home|home|retry|try again|reload|refresh|help|contact|learn more|close)\b", re.I)
 
@@ -120,7 +129,9 @@ class Interruptions:
 
     def _on_dialog(self, dialog):
         kind, text = dialog.type, _short(dialog.message)
-        accept = kind == self._expected and dialog.page is self.current_page
+        message = str(dialog.message)  # the whole text: a second request may sit past the shortened part
+        accept = (kind == self._expected and dialog.page is self.current_page
+                  and (kind != "confirm" or bool(_SENDING.search(message)) and not _MORE.search(message)))
         try:
             if accept:
                 self._expected = None
@@ -155,7 +166,8 @@ class Interruptions:
 
     @contextmanager
     def expect_dialog(self, kind):
-        """Accept one dialog of this type. Use only around a press the user approved."""
+        """Accept one dialog of this type, a confirm only if it asks about sending the application.
+        Use only around a press the user approved."""
         self._expected = kind
         try:
             yield
@@ -271,8 +283,9 @@ class Interruptions:
             need = "Your session has expired and the site wants you to sign in again."
         else:
             need = "This page needs you to sign in."
+        # the page's words go last: the runner cuts everything after them once a private value was entered
         answer = self._ask(Question(
-            text=f"{need}{_says(info.heading)} Do it yourself in the browser, then press Done.", kind="handoff"))
+            text=f"{need} Do it yourself in the browser, then press Done.{_says(info.heading)}", kind="handoff"))
         return "done" if answer.action == "done" and not self.should_stop() else "stopped"
 
     def blocked_by_site(self, page) -> bool:

@@ -284,3 +284,90 @@ def test_steps_and_generated_names(page, html, page_type, expected):
     page.set_content(html)
     info = info_of(page)
     assert (info.page_type, roles(info)) == (page_type, expected)
+
+
+# ----- confirmations, step lines, robot checks
+
+SIDE = ("<nav><a href=#>Home</a></nav><a href=#>Back to jobs</a><a href=#>Apply to another job</a>"
+        "<label>Search jobs <input type=search></label>"
+        "<footer><label>Email for our newsletter <input></label><button>Subscribe</button>"
+        "<p>We verify you are a human with a hidden check.</p></footer>")
+
+
+@pytest.mark.parametrize("extra", ["", SIDE], ids=["bare", "with_side_boxes"])
+@pytest.mark.parametrize("html", [
+    "<h2>Application received</h2>",
+    "<p>Your application has been received and we will review it.</p>",
+    "<p>Your application for Help Desk Analyst was successfully submitted.</p>",
+    "<p>Thank you, Maya, for applying!</p>",
+    "<p>Thank you for submitting your application. We will be in touch.</p>",
+    "<p>We\u2019ve received your application.</p>",
+    "<p>You have successfully applied to Example Corp.</p>",
+    "<p>Success! Application submitted successfully.</p>",
+    "<p>Your confirmation number is AB-48213.</p>",
+    "<p>Your application was sent. Do not submit it again.</p>",
+])
+def test_real_confirmations(page, html, extra):
+    page.set_content(html + extra)
+    assert confirmation_info(page)[0] is True
+    assert info_of(page).page_type == "confirmation"
+
+
+@pytest.mark.parametrize("html", [
+    "<p>A confirmation number is emailed for every application.</p>",
+    "<p>Your application will be submitted when you press the button.</p>",
+    "<p>Thank you for your application interest.</p>",
+    "<p>Has your application been received?</p>",
+    "<p>Every application received is reviewed by a person.</p>",
+    "<p>Once your application is received, we reply within a week.</p>",
+    "<p>Thank you for applying.</p><button>Submit</button>",
+    "<p>Thank you for applying to Example Corp.</p><a href=#>Apply now</a>",
+    "<p>Your application has been received.</p><button>Continue</button>",
+    "<p>Thank you for your application.</p><label>Nickname <input value=Sam></label>",
+    "<p>Your application has been received.</p><p>Error 500: nothing was saved.</p>",
+    "<p>Thank you for applying.</p><p role=alert>Something broke. Try again.</p>",
+    "<p>Thank you for applying.</p><p class=error>Your application was not submitted</p>",
+])
+def test_near_misses_are_not_confirmations(page, html):
+    page.set_content(html)
+    assert confirmation_info(page) == (False, "", "")
+    assert info_of(page).page_type != "confirmation"
+
+
+@pytest.mark.parametrize("text,page_type,role", [
+    ("<p>Step 2 of 5</p>", "step", "next"),
+    ("<h2>Step 2 of 5: Education</h2>", "step", "next"),
+    ("<p>(Step 2 of 5)</p>", "step", "next"),
+    ("<p>This application is step 1 of 4.</p>", "single", "submit"),
+    ("<p>Step 1 of 4 is this form, then we call you.</p>", "single", "submit"),
+    ("<p>Step 2 of 5</p><p>You are on step 5 of 5 of our process.</p>", "step", "submit"),
+])
+def test_only_an_indicator_makes_a_step(page, text, page_type, role):
+    page.set_content(text + "<label>N<input></label><button>Continue</button>")
+    info = info_of(page)
+    assert (info.page_type, info.controls[0].role) == (page_type, role)
+
+
+@pytest.mark.parametrize("html,dialog", [
+    ("<label>Name<input></label><footer>Please verify you are a human.</footer>", ""),
+    ("<a href=#>Apply now</a><footer>We verify you are a human.</footer>", ""),
+    ("<h1>Verify you are a human</h1><button>Verify</button>", "captcha"),
+    ("<p>Please confirm you are human</p><label><input type=checkbox> I'm not a robot</label>", "captcha"),
+    ("<label>Name<input></label><div class=g-recaptcha style='width:300px;height:70px'>x</div>", "captcha"),
+])
+def test_robot_check(page, html, dialog):
+    page.set_content(html)
+    assert info_of(page).dialog == dialog
+
+
+@pytest.mark.parametrize("line,empty", [
+    ("Select...", True), ("Choose one", True), ("--", True), ("Please select", True),
+    ("-- Select State --", True), ("Select a department", True),
+    ("Select Medical", False), ("Choose not to disclose", False), ("C++", False),
+])
+def test_select_placeholder(page, line, empty):
+    page.set_content(f"<label>D<select><option>{line}</option><option>Sales</option></select></label>")
+    [f] = info_of(page).fields
+    assert f.is_empty is empty
+    assert f.options == (["Sales"] if empty else [line, "Sales"])
+    assert f.current_value == ("" if empty else line)

@@ -2,7 +2,7 @@
 
 A Windows app that helps a blind NVDA user complete an online job application, from the job link to a confirmed submission. It reads the form, fills in answers from a saved profile, checks each one, and asks whenever it is unsure. It never presses Submit without a yes for that application.
 
-This is a first version. It has been tested on made-up practice forms on a Mac. It has not yet been tested on Windows, with NVDA or with a live AI model. See `ACCEPTANCE.md` for what has been checked.
+This is a first version. It has been tested on made-up practice forms on a Mac. It has not yet been tested on Windows, with NVDA or with a live AI model. The acceptance tests are not finished, so do not use it for a real application yet.
 
 ## What it does not do
 
@@ -64,6 +64,8 @@ Please read these before using the app on a real application.
 
 - A site can make a button called Next send the application early. If the page shows no sign of this, the app cannot tell before pressing it.
 - While filling a field, the app blocks the usual ways a site can send the form. A site that waits longer than 0.3 seconds, or sends data with its own script, can get past this.
+- If a page's own script freezes the browser, Stop closes the browser after about 3 seconds. If Submit was already pressed, it waits longer, to check the result.
+- Some real confirmations are reported as unclear, such as unusual wording or a language other than English. The app then warns you before applying to that job again.
 - A private number with no useful label is recognised by its shape. This can miss one split over two boxes, or over boxes that are not next to each other.
 - Text inside pictures cannot be read, so it cannot be hidden in receipt pictures.
 - Some hidden trap fields, such as one covered by something else, can look like real fields.
