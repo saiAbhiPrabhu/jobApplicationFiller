@@ -316,7 +316,9 @@ def test_history_keeps_selection_and_focus(app, frame):
     t.start()
     t.join()
     until(app, lambda: frame.history.GetCount() == 4)
-    assert frame.history.GetStringSelection() == "m1" and wx.Window.FindFocus() == frame.status
+    assert frame.history.GetStringSelection() == "m1"
+    # None while another program is in front, so wait; a stolen focus would never come back
+    until(app, lambda: wx.Window.FindFocus() == frame.status)
     for i in range(96):
         frame.add_message(f"n{i}")
     frame.history.SetSelection(50)

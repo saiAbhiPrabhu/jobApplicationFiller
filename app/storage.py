@@ -132,12 +132,23 @@ class SubmissionLog:
     def find(self, url: str) -> dict | None:
         return self._load().get(_norm_url(url))
 
-    def mark_pressed(self, url: str, company: str, title: str) -> None:
+    def mark_pressed(self, url: str, company: str, title: str) -> dict | None:
+        """Returns the record this one replaces, for undo_press."""
         data = self._load()
+        earlier = data.get(_norm_url(url))
         data[_norm_url(url)] = {
             "url": url, "company": company, "title": title,
             "time": datetime.now(timezone.utc).isoformat(), "status": "submit_pressed",
         }
+        self._save(data)
+        return earlier
+
+    def undo_press(self, url: str, earlier: dict | None) -> None:
+        """Only for a press the site clearly rejected, or that just opened another step."""
+        data = self._load()
+        data.pop(_norm_url(url), None)
+        if earlier:
+            data[_norm_url(url)] = earlier
         self._save(data)
 
     def mark_submitted(self, url: str) -> None:
