@@ -12,12 +12,14 @@ shortcut: iframe fields come right after their parent frame's fields, not at the
 iframe's position; mutation tracking covers the document, not shadow roots.
 """
 
+import re
 import time
+from typing import Literal
 
 from playwright.sync_api import Error as PlaywrightError
 
-from app.policy import classify
-from app.schemas import Field, Sensitivity
+from app.policy import classify, classify_control, page_fingerprint
+from app.schemas import Field, PageType, Sensitivity, Strict
 
 class FieldGone(Exception):
     """The control is missing or ambiguous. The message never holds page values."""
@@ -162,6 +164,37 @@ function customValue(el) {  // value of a control that is not input, select or t
 const markedRequired = el => rawLabels(el).some(t => /\*$/.test(t) || /\(required\)/i.test(t));
 """
 
+# Unique CSS for an element; needs `roots`, the document and every open shadow root.
+_LOCATORS = r"""
+const nested = (r, R) => { for (let x = r; x; x = x.host ? x.host.getRootNode() : null) if (x === R) return true; return false; };
+function matches(R, s) {  // Playwright CSS pierces open shadow roots, so count them too
+  try { return roots.filter(r => nested(r, R)).flatMap(r => [...r.querySelectorAll(s)]); } catch (e) { return []; }
+}
+function structural(el) {
+  const parts = [];
+  for (let n = el; n && n.nodeType === 1; n = n.parentNode.nodeType === 1 ? n.parentNode : null)
+    parts.unshift(n.localName + ":nth-child(" + ([...n.parentNode.children].indexOf(n) + 1) + ")");
+  return parts.join(" > ");
+}
+function local(el, R) {  // unique id, then name plus type, then structural path
+  if (el.id) { const s = '[id="' + esc(el.id) + '"]', m = matches(R, s); if (m.length === 1 && m[0] === el) return s; }
+  const nm = el.getAttribute("name");
+  if (nm) {
+    const ty = el.getAttribute("type");
+    const s = el.localName + '[name="' + esc(nm) + '"]' + (ty ? '[type="' + esc(ty) + '"]' : "");
+    const m = matches(R, s);
+    if (m.length === 1 && m[0] === el) return s;
+  }
+  return structural(el);
+}
+function full(el, last) {
+  let R = el.getRootNode();
+  const segs = [last(R)];
+  while (R instanceof ShadowRoot) { const h = R.host; R = h.getRootNode(); segs.unshift(local(h, R)); }
+  return segs.join(" >> ");
+}
+"""
+
 # Pass 1: metadata only. Returns {items, closed}.
 _WALK = (
     "() => {" + _LIB + r"""
@@ -215,33 +248,7 @@ function walk(n) {
 }
 walk(document);
 
-const nested = (r, R) => { for (let x = r; x; x = x.host ? x.host.getRootNode() : null) if (x === R) return true; return false; };
-function matches(R, s) {  // Playwright CSS pierces open shadow roots, so count them too
-  try { return roots.filter(r => nested(r, R)).flatMap(r => [...r.querySelectorAll(s)]); } catch (e) { return []; }
-}
-function structural(el) {
-  const parts = [];
-  for (let n = el; n && n.nodeType === 1; n = n.parentNode.nodeType === 1 ? n.parentNode : null)
-    parts.unshift(n.localName + ":nth-child(" + ([...n.parentNode.children].indexOf(n) + 1) + ")");
-  return parts.join(" > ");
-}
-function local(el, R) {  // unique id, then name plus type, then structural path
-  if (el.id) { const s = '[id="' + esc(el.id) + '"]', m = matches(R, s); if (m.length === 1 && m[0] === el) return s; }
-  const nm = el.getAttribute("name");
-  if (nm) {
-    const ty = el.getAttribute("type");
-    const s = el.localName + '[name="' + esc(nm) + '"]' + (ty ? '[type="' + esc(ty) + '"]' : "");
-    const m = matches(R, s);
-    if (m.length === 1 && m[0] === el) return s;
-  }
-  return structural(el);
-}
-function full(el, last) {
-  let R = el.getRootNode();
-  const segs = [last(R)];
-  while (R instanceof ShadowRoot) { const h = R.host; R = h.getRootNode(); segs.unshift(local(h, R)); }
-  return segs.join(" >> ");
-}
+""" + _LOCATORS + r"""
 function nearby(el) {
   // previous siblings only; stop at a heading or anything holding a control; climb only
   // while the parent holds no other control
@@ -493,3 +500,303 @@ def wait_settled(page, timeout=5.0, should_stop=lambda: False):
             prev = None
         page.wait_for_timeout(50)
     return False
+
+
+# ---------- page-level reading ----------
+
+
+class Control(Strict):
+    control_id: str
+    page_id: str
+    frame_path: list[int] = []
+    visible_text: str = ""
+    accessible_name: str = ""
+    locator: str = ""
+    disabled: bool = False
+    role: Literal["next", "submit", "start", "uncertain", "other"] = "other"
+
+
+class PageInfo(Strict):
+    page_id: str
+    page_type: PageType
+    heading: str = ""
+    step_text: str = ""
+    step: int | None = None
+    total: int | None = None
+    job_heading: str = ""
+    fields: list[Field] = []
+    controls: list[Control] = []
+    closed_regions: list[str] = []
+    page_errors: list[str] = []
+    dialog: str = ""
+    fingerprint: str
+
+
+# Visible text and accessible name are collected separately; they can disagree.
+_NAMES = r"""
+const seen = new Map();
+const gone = e => { if (!seen.has(e)) seen.set(e, hidden(e)); return seen.get(e); };
+const isInputButton = e => e.localName === "input";
+function shown(el) {
+  if (isInputButton(el)) return T(el.type === "image" ? el.alt : el.value);
+  let s = "";
+  (function rec(x) {
+    for (const c of x.childNodes) {
+      if (c.nodeType === 3) { if (!gone(x.nodeType === 1 ? x : x.host)) s += c.data; }
+      else if (c.nodeType === 1 && !/^(script|style)$/.test(c.localName)) { rec(c); s += " "; }
+    }
+    if (x.shadowRoot) rec(x.shadowRoot);
+  })(el);
+  return T(s);
+}
+function accName(el) {
+  const R = el.getRootNode();
+  const by = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean)
+    .map(i => R.getElementById(i)).filter(Boolean).map(e => textOf(e)).join(" ").trim();
+  if (by) return by;
+  const al = T(el.getAttribute("aria-label"));
+  if (al) return al;
+  if (isInputButton(el)) return shown(el);
+  let s = "";
+  (function rec(x) {
+    for (const c of x.childNodes) {
+      if (c.nodeType === 3) s += c.data;
+      else if (c.nodeType === 1 && !/^(script|style)$/.test(c.localName)) {
+        const cs = getComputedStyle(c);
+        if (cs.display === "none" || cs.visibility !== "visible" || c.getAttribute("aria-hidden") === "true") continue;
+        if (c.localName === "img") s += " " + c.alt; else { rec(c); s += " "; }
+      }
+    }
+  })(el);
+  return T(s) || T(el.getAttribute("title"));
+}
+"""
+
+# Page text, headings, alerts and controls of one frame. No field values are read.
+_PAGE = (
+    "() => {" + _LIB + _NAMES + r"""
+const roots = [document], all = [];
+(function walk(n) {
+  for (const c of n.children) {
+    if (/^(script|style|template|noscript)$/.test(c.localName)) continue;
+    all.push(c);
+    if (c.shadowRoot) { roots.push(c.shadowRoot); walk(c.shadowRoot); }
+    walk(c);
+  }
+})(document);
+""" + _LOCATORS + r"""
+const up = (el, test) => { for (let n = el; n; n = parentOf(n)) if (test(n)) return n; return null; };
+const vis = sel => all.filter(e => e.matches(sel) && !gone(e));
+const DIALOG = "[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]";
+const TYPED = "input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]),select,textarea";
+const banners = vis(DIALOG + ",[id*=cookie i],[class*=cookie i],[id*=consent i],[class*=consent i]")
+  .filter(e => !/^(html|body|form|main)$/.test(e.localName) && !e.querySelector(TYPED) && /cookie/i.test(e.textContent));
+const inBanner = el => !!up(el, n => banners.includes(n));
+
+const blocks = new Map();
+for (const e of all) {
+  if (SKIP.test(e.localName) && e.localName !== "button") continue;
+  if (up(e, n => isEditable(n) || n.matches("select,textarea,[class*=error i]"))) continue;
+  const own = [...e.childNodes].filter(c => c.nodeType === 3).map(c => c.data).join("");
+  if (!C(own) || gone(e)) continue;
+  const block = up(e, n => !/^(inline|contents)/.test(getComputedStyle(n).display)) || e;
+  blocks.set(block, (blocks.get(block) || "") + " " + own);
+}
+// whole blocks in document order, so "Step <b>2</b> of 5" reads as one line
+const lines = [...blocks.keys()].map(b => T(shown(b))).filter(Boolean);
+
+const heads = vis("h1,h2,h3,h4,h5,h6,[role=heading]").filter(h => !inBanner(h));
+const h1 = heads.find(h => h.localName === "h1");
+const sub = heads.find(h => h.localName !== "h1");
+const progress = vis("progress[value],[role=progressbar][aria-valuenow],[aria-current=step]")[0];
+
+const forms = [];
+const controls = vis("button,input[type=button],input[type=submit],input[type=reset],input[type=image],[role=button],a[href]")
+  .map(el => {
+    const form = el.closest("form");
+    if (form && !forms.includes(form)) forms.push(form);
+    return {
+      text: shown(el), name: accName(el), locator: full(el, R => local(el, R)),
+      disabled: el.matches(":disabled") || el.getAttribute("aria-disabled") === "true",
+      link: el.localName === "a" && el.getAttribute("role") !== "button",
+      nav: !!up(el, n => n.matches("nav,header,footer,[role=navigation]")),
+      reset: el.type === "reset", banner: inBanner(el), form: forms.indexOf(form),
+    };
+  });
+
+const alerts = vis("[role=alert],[aria-live=assertive],.alert-danger,.alert-error,.error-summary,.form-error")
+  .filter(e => !ERRSET.has(e) && !e.querySelector(CTRL)
+    && !(e.id && all.some(c => c.matches(CTRL) && (c.getAttribute("aria-describedby") || "").split(/\s+/).includes(e.id))))
+  .map(e => T(shown(e))).filter(Boolean);
+const modal = vis(DIALOG).find(d => d.matches("dialog:modal,[aria-modal=true],[role=alertdialog]"));
+return {
+  lines, controls, alerts,
+  h1: h1 ? textOf(h1) : "", heading: sub ? textOf(sub) : "",
+  progress: progress ? T(shown(progress)) || "progress " + (progress.getAttribute("aria-valuenow") || progress.getAttribute("value") || "") : "",
+  password: vis("input[type=password]").length > 0,
+  captcha: vis("iframe[src*=captcha i],.g-recaptcha,.h-captcha,.cf-turnstile")
+    .some(e => !up(e, n => n.matches(".grecaptcha-badge"))),
+  answers: vis("dl,table").length > 0,
+  banner: banners.length > 0,
+  modal: modal ? "dialog: " + T(shown(modal)).slice(0, 80) : "",
+};
+}"""
+)
+
+_NAME_OF = "el => {" + _LIB + _NAMES + "return [shown(el), accName(el)];}"
+
+_CAPTCHA_TEXT = re.compile(r"not a robot|(confirm|verify) (that )?you( a|['’])re (a )?human|\bcaptcha challenge\b", re.I)
+_CONFIRMED = re.compile(
+    r"application (has been |was )?(successfully )?(received|submitted)|thank(s| you) for (applying|your application)"
+    r"|confirmation (number|code|#)", re.I)
+_NOT_CONFIRMED = re.compile(r"\b(no|not|never|unable|fail\w*|error|will|once|after|when|before|until|if)\b|n['’]t\b", re.I)
+_NUMBER = re.compile(
+    r"(?:confirmation|reference)\s*(?:number|code|id|no\.|#)?\s*(?:is\b)?\s*[:#]?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{2,})", re.I)
+_STEP = re.compile(r"\bstep\s+(\d+)\s+of\s+(\d+)\b", re.I)
+# Buttons that are plainly not a forward step. Next and Submit words are checked first.
+_OTHER = re.compile(
+    r"^(back|previous|prev|go back|cancel|clear|reset|close|dismiss|help|menu|search|show|hide"
+    r"|choose|select|attach|upload|browse|add|edit|remove|delete|sign ?in|log ?in)\b"
+    r"|calendar|date picker|save (as )?draft|save for later|^[\d<>«»‹›←→×x+\-]{1,3}$", re.I)
+_LINK_FORWARD = re.compile(r"^(apply|next|continue|submit|start)\b", re.I)
+_REJECT = re.compile(
+    r"\b(reject|decline)\b|\b(necessary|essential)( cookies)? only\b|\bonly (strictly )?(necessary|essential)\b", re.I)
+
+
+def _scan(page):
+    """[(frame path, page data)] for every visible frame."""
+    out = []
+    for frame, path in _frames(page):
+        try:
+            out.append((path, frame.evaluate(_PAGE)))
+        except PlaywrightError:
+            continue  # frame detached or navigating
+    return out
+
+
+def _confirmation(lines):
+    sentences = [s for line in lines for s in re.split(r"(?<=[.!?])\s+", line) if not _NOT_CONFIRMED.search(s)]
+    hits = [s for s in sentences if _CONFIRMED.search(s)]
+    if not hits:
+        return False, "", ""
+    number = _NUMBER.search("\n".join(sentences))
+    return True, " ".join(hits)[:200], number[1] if number else ""
+
+
+def confirmation_info(page):
+    """(clear confirmation shown, short text, confirmation number or "")."""
+    if any(items for _, _, items in _meta(page)[0]):
+        return False, "", ""  # a form is still open
+    return _confirmation([line for _, d in _scan(page) for line in d["lines"]])
+
+
+def _words(c):
+    return [t for t in (c["text"], c["name"]) if t]
+
+
+def _roles(raw, **context):
+    """One role per raw control. `raw` is [(frame path, control dict)]."""
+    roles, candidates, last = [], [], {}
+    for i, (path, c) in enumerate(raw):
+        role = classify_control(c["text"], c["name"], **context)
+        plain = c["reset"] or (_words(c) and all(_OTHER.search(t) for t in _words(c)))
+        if c["banner"] or (c["link"] and (c["nav"] or not any(_LINK_FORWARD.search(t) for t in _words(c)))):
+            role = "other"
+        elif role == "uncertain":
+            if plain or c["link"]:
+                role = "other"
+            else:
+                candidates.append(i)
+        if not (c["link"] or c["banner"] or plain):
+            last[(tuple(path), c["form"])] = i
+        roles.append(role)
+    for i in candidates:
+        if i not in last.values():
+            roles[i] = "other"
+    return roles
+
+
+def _controls(raw, roles, page_id):
+    return [Control(control_id=f"{page_id}_c{n:02d}", page_id=page_id, frame_path=path,
+                    visible_text=c["text"], accessible_name=c["name"], locator=c["locator"],
+                    disabled=c["disabled"], role=role)
+            for n, ((path, c), role) in enumerate(zip(raw, roles), 1)]
+
+
+def read_page(page, page_id):
+    fields, closed = read_fields(page, page_id)
+    data = _scan(page)
+    lines = [line for _, d in data for line in d["lines"]]
+    raw = [(path, c) for path, d in data for c in d["controls"]]
+    job = next((d["h1"] for _, d in data if d["h1"]), "")
+    heading = next((d["heading"] for _, d in data if d["heading"]), job)
+    match = next((m for line in lines if (m := _STEP.search(line))), None)
+    progress = next((d["progress"] for _, d in data if d["progress"]), "")
+    step_text = match[0] if match else progress
+    step, total = (int(match[1]), int(match[2])) if match else (None, None)
+
+    captcha = any(d["captcha"] for _, d in data) or any(
+        _CAPTCHA_TEXT.search(t) for t in lines + [f.label for f in fields])
+    early = _roles(raw, page_type="step", has_fields=bool(fields))
+    has_next = "next" in early
+    has_submit = "submit" in early or "uncertain" in early
+    if captcha or any(d["password"] for _, d in data):
+        page_type = "sign_in"
+    elif not fields and _confirmation(lines)[0]:
+        page_type = "confirmation"
+    elif re.search(r"\breview\b", f"{heading} {step_text}", re.I) or (
+            not fields and has_submit and any(d["answers"] for _, d in data)):
+        page_type = "review"
+    elif step_text or has_next:
+        page_type = "step"
+    elif fields and has_submit:
+        page_type = "single"
+    else:
+        page_type = "unknown"
+
+    roles = _roles(raw, page_type=page_type, has_fields=bool(fields),
+                   is_last_step=step is not None and step >= total)
+    dialog = "captcha" if captcha else "cookie banner" if any(d["banner"] for _, d in data) else next(
+        (d["modal"] for _, d in data if d["modal"]), "")
+    # an error on a page with a user_enters field may repeat what the user typed
+    private = any(f.sensitivity == Sensitivity.USER_ENTERS for f in fields)
+    return PageInfo(
+        page_id=page_id, page_type=page_type, heading=heading, step_text=step_text, step=step,
+        total=total, job_heading=job, fields=fields, controls=_controls(raw, roles, page_id),
+        closed_regions=closed, dialog=dialog,
+        page_errors=[] if private else [a for _, d in data for a in d["alerts"]],
+        fingerprint=page_fingerprint(step_text, heading, [f.label for f in fields]),
+    )
+
+
+def find_control(page, control):
+    """Locate the control again. Raises FieldGone unless exactly one element matches and
+    its visible text and accessible name are unchanged."""
+    try:
+        frame = page.main_frame
+        for i in control.frame_path:
+            frame = frame.child_frames[i]
+        loc = frame.locator(control.locator)
+        same = loc.count() == 1 and loc.evaluate(_NAME_OF) == [control.visible_text, control.accessible_name]
+    except (IndexError, PlaywrightError):
+        raise FieldGone(f"control {control.control_id} not found") from None
+    if not same:
+        raise FieldGone(f"control {control.control_id} not found or changed")
+    return loc
+
+
+def cookie_choice(page):
+    """The Reject or Necessary-only button of a cookie banner, or None."""
+    raw = [(path, c) for path, d in _scan(page) for c in d["controls"]]
+    for control, (_, c) in zip(_controls(raw, ["other"] * len(raw), "p0"), raw):
+        if c["banner"] and not c["disabled"] and any(_REJECT.search(t) for t in _words(c)):
+            return control
+    return None
+
+
+def page_changed(before, after):
+    """True when step text, heading or field labels differ and no new error appeared.
+    The URL is deliberately not compared."""
+    def errors(info):
+        return set(info.page_errors) | {(f.label, f.error_text) for f in info.fields if f.error_text}
+    return before.fingerprint != after.fingerprint and not errors(after) - errors(before)

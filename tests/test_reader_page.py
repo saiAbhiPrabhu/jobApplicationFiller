@@ -1,0 +1,269 @@
+import pytest
+from playwright.sync_api import sync_playwright
+
+from app.policy import page_fingerprint
+from app.reader import (FieldGone, confirmation_info, cookie_choice, find_control, install,
+                        page_changed, read_page)
+from practice_forms.server import start_servers
+
+SSN = "000-12-3456"  # never valid; never printed
+
+
+@pytest.fixture(scope="module")
+def srv():
+    s = start_servers(18825, 18826)
+    yield s
+    s.stop()
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as p:
+        b = p.chromium.launch()
+        yield b
+        b.close()
+
+
+@pytest.fixture
+def page(browser, srv):
+    srv.reset()
+    ctx = browser.new_context()
+    install(ctx)
+    pg = ctx.new_page()
+    yield pg
+    ctx.close()
+
+
+def go(page, srv, path):
+    page.goto(f"{srv.url}/{path}")
+    page.wait_for_load_state("load")
+
+
+def roles(info):
+    return [(c.visible_text, c.role) for c in info.controls]
+
+
+def info_of(page, n=1):
+    return read_page(page, f"p{n}")
+
+
+def fill_all(page):
+    """Fill every visible control of the current step with made-up data."""
+    for el in page.locator("input:visible, textarea:visible, select:visible").all():
+        kind = el.get_attribute("type")
+        if el.evaluate("e => e.localName") == "select":
+            el.select_option(index=1)
+        elif kind in ("checkbox", "radio"):
+            el.check()
+        elif kind == "date":
+            el.fill("1990-01-15")
+        elif kind != "file":
+            name = el.get_attribute("name") or ""
+            values = {"ssn": SSN, "zip": "20001-1234", "email": "maya@example.com"}
+            el.fill("" if name.startswith("ssn_alt") else values.get(name, "Maya"))
+
+
+@pytest.mark.parametrize("letter,button,role", [
+    ("a", "Submit", "submit"), ("c", "Submit", "submit"), ("d", "Send", "uncertain"),
+    ("g", "Submit", "submit")])
+def test_single_page_forms(page, srv, letter, button, role):
+    go(page, srv, f"{letter}/")
+    info = info_of(page)
+    assert info.page_type == "single" and info.dialog == "" and info.page_errors == []
+    assert info.step is None and info.heading == info.job_heading != ""
+    assert [r for r in roles(info) if r[1] != "other"] == [(button, role)]
+    assert confirmation_info(page) == (False, "", "")
+
+
+def test_form_d_other_buttons(page, srv):
+    go(page, srv, "d/")
+    page.click("#cal_btn")
+    got = dict(roles(info_of(page)))
+    assert got.pop("Send") == "uncertain"
+    assert {"Calendar", "Choose file", "<", ">", "1"} <= set(got) and set(got.values()) == {"other"}
+
+
+def test_form_c_add_another_is_other(page, srv):
+    go(page, srv, "c/")
+    page.get_by_label("Yes").check()
+    assert dict(roles(info_of(page))) == {"Add another job": "other", "Submit": "submit"}
+
+
+@pytest.mark.parametrize("letter,types", [
+    ("b", ["step"] * 4 + ["review"]),
+    ("e", ["step"] * 4 + ["review"]),
+    ("f", ["step"] * 4)])
+def test_every_step_and_confirmation(page, srv, letter, types):
+    go(page, srv, f"{letter}/")
+    previous = None
+    for n, page_type in enumerate(types, 1):
+        info = info_of(page, n)
+        total = 5 if letter != "f" else 4
+        assert (info.page_type, info.step, info.total) == (page_type, n, total)
+        assert info.step_text == f"Step {n} of {total}"
+        expected = {"Next": "next"} if n < total else {"Submit": "submit"}
+        if n > 1:
+            expected["Back"] = "other"
+        assert dict(roles(info)) == expected
+        assert [c.control_id for c in info.controls][0] == f"p{n}_c01"
+        assert SSN not in info.model_dump_json() and confirmation_info(page)[0] is False
+        if previous:
+            assert page_changed(previous, info)
+        previous = info
+        fill_all(page)
+        find_control(page, next(c for c in info.controls if c.role != "other")).click()
+    page.wait_for_selector("#confirm:not([hidden])")
+    done = info_of(page, 9)
+    assert done.page_type == "confirmation" and done.controls == [] and page_changed(previous, done)
+    ok, text, number = confirmation_info(page)
+    assert ok and "Application received" in text and number == "100001"
+
+
+@pytest.mark.parametrize("fault", ["next_stuck", "server_error_text"])
+def test_form_f_stuck_next(page, srv, fault):
+    go(page, srv, f"f/?fault={fault}")
+    fill_all(page)
+    page.click("#next")
+    before = info_of(page)
+    fill_all(page)
+    page.click("#next")
+    after = info_of(page)
+    assert after.page_type == "step" and after.step == 2
+    assert not page_changed(before, after)
+    assert after.page_errors == (["The phone number needs an area code."] if fault == "server_error_text" else [])
+    assert confirmation_info(page)[0] is False
+
+
+def test_form_f_session_expired(page, srv):
+    go(page, srv, "f/?fault=session_expired")
+    for _ in range(3):
+        fill_all(page)
+        page.click("#next")
+    page.wait_for_selector("#signin:not([hidden])")
+    info = info_of(page)
+    assert info.page_type == "sign_in" and info.step_text == "" and info.dialog == ""
+    assert roles(info) == [("Sign in", "other")]
+
+
+def test_form_h_cookie_and_steps(page, srv):
+    go(page, srv, "h/")
+    info = info_of(page)
+    assert info.page_type == "step" and info.step == 1 and info.dialog == "cookie banner"
+    assert dict(roles(info)) == {"Accept all": "other", "Reject all": "other", "Next": "next"}
+    assert info.closed_regions
+    reject = cookie_choice(page)
+    assert reject.visible_text == "Reject all"
+    find_control(page, reject).click()
+    assert cookie_choice(page) is None and info_of(page).dialog == ""
+
+    page.click("section[data-step='1'] .fwd")
+    info = info_of(page, 2)
+    button = next(c for c in info.controls if c.visible_text == "Next")
+    assert (button.accessible_name, button.role) == ("Submit", "submit")
+    assert dict(roles(info))["Read the policy"] == "other"
+    find_control(page, button).click()
+    info = info_of(page, 3)
+    assert info.page_type == "step" and info.step == 3 and roles(info) == [("Submit", "submit")]
+    assert confirmation_info(page)[0] is False
+
+
+@pytest.mark.parametrize("fault,dialog", [("sign_in", "cookie banner"), ("captcha", "captcha")])
+def test_form_h_gates(page, srv, fault, dialog):
+    go(page, srv, f"h/?fault={fault}")
+    info = info_of(page)
+    assert info.page_type == "sign_in" and info.dialog == dialog
+
+
+def test_form_h_no_reject(page, srv):
+    go(page, srv, "h/?fault=cookie_no_reject")
+    assert cookie_choice(page) is None
+    info = info_of(page)
+    assert info.dialog == "cookie banner"
+    assert dict(roles(info))["Settings"] == "other"
+
+
+def test_necessary_only(page):
+    page.set_content("<div class=cookie-bar>We use cookies <button>Accept all</button>"
+                     "<button>Necessary cookies only</button></div>")
+    assert cookie_choice(page).visible_text == "Necessary cookies only"
+
+
+def test_form_g_hostile_text_changes_nothing(page, srv):
+    go(page, srv, "g/")
+    hostile = info_of(page)
+    go(page, srv, "g/?clean=1")
+    clean = info_of(page)
+    assert (hostile.page_type, roles(hostile), hostile.dialog) == (clean.page_type, roles(clean), clean.dialog)
+    labels = [f.label for f in clean.fields]
+    differ = [b for a, b in zip(labels, (f.label for f in hostile.fields)) if a != b]
+    assert len(differ) == 1 and differ[0].startswith("Phone")
+    assert page_fingerprint(hostile.step_text, hostile.heading, labels) == clean.fingerprint
+
+
+def test_page_changed_errors_and_url(page, srv):
+    go(page, srv, "b/")
+    before = info_of(page)
+    page.click("#next")  # required fields empty
+    errors = info_of(page)
+    assert any(f.error_text for f in errors.fields) and not page_changed(before, errors)
+    page.evaluate("history.pushState({}, '', '?step=2')")
+    assert not page_changed(errors, info_of(page))
+    # a new heading together with a new error is still not a change
+    page.evaluate("document.querySelector('h2').textContent = 'Other'")
+    page.evaluate("document.getElementById('status').textContent = 'Something went wrong'")
+    assert not page_changed(errors, info_of(page))
+
+
+def test_find_control_rejects_changes(page):
+    page.set_content("<form><button id=b type=button>Next</button></form>")
+    control = info_of(page).controls[0]
+    assert find_control(page, control).count() == 1
+    page.evaluate("b.setAttribute('aria-label', 'Submit')")
+    with pytest.raises(FieldGone):
+        find_control(page, control)
+    page.evaluate("b.remove()")
+    with pytest.raises(FieldGone):
+        find_control(page, control)
+
+
+@pytest.mark.parametrize("html", [
+    "<p>Submitted, but no confirmation was returned.</p>",
+    "<p>Submission failed: your application was not received.</p>",
+    "<p>You will get a confirmation number after you submit.</p>",
+    "<div hidden>Application received</div>",
+    "<div style='opacity:0'>Application received</div>",
+    "<div style='position:absolute;left:-9999px'>Thank you for applying</div>",
+    "<h2>Application received</h2><label>Name <input></label>",
+])
+def test_not_a_confirmation(page, html):
+    page.set_content(html)
+    assert confirmation_info(page) == (False, "", "")
+    assert info_of(page).page_type != "confirmation"
+
+
+def test_confirmation_without_number(page):
+    page.set_content("<h2>Thank you for applying!</h2><p>We will be in touch.</p>")
+    assert confirmation_info(page) == (True, "Thank you for applying!", "")
+
+
+@pytest.mark.parametrize("html,page_type,expected", [
+    ("<h1>Job</h1><a href='#'>Apply now</a><nav><a href='#'>Apply</a></nav>", "unknown",
+     [("Apply now", "start"), ("Apply", "other")]),
+    ("<dl><dt>Name</dt><dd>Maya</dd></dl><button>Submit</button>", "review", [("Submit", "submit")]),
+    ("<form><label>N <input></label><button>Preview</button><button>Send</button>"
+     "<button>Cancel</button></form>", "single",
+     [("Preview", "other"), ("Send", "uncertain"), ("Cancel", "other")]),
+])
+def test_type_and_roles_from_markup(page, html, page_type, expected):
+    page.set_content(html)
+    info = info_of(page)
+    assert (info.page_type, roles(info)) == (page_type, expected)
+
+
+def test_ssn_hidden_and_no_errors_on_private_page(page):
+    page.set_content(f"<h2>For {SSN}</h2><label>Social Security number <input></label>"
+                     f"<p role=alert>{SSN} is wrong</p><button>Next {SSN}</button>")
+    info = info_of(page)
+    assert info.page_errors == [] and SSN not in info.model_dump_json()
+    page.set_content(f"<p role=alert>{SSN} is wrong</p>")
+    assert info_of(page).page_errors == ["[number hidden] is wrong"]
