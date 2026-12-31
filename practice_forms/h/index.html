@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Apply: Office Assistant at Example Corp</title>
+<style>body{font:16px sans-serif;max-width:40rem;margin:2rem auto}label{display:block;margin-top:1rem}
+#cookie{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:flex-end;z-index:10}
+#cookie[hidden]{display:none}#cookie div{background:#fff;width:100%;padding:1rem}.box{border:2px solid #444;padding:1rem;margin:1rem 0}</style></head>
+<body>
+<div id="cookie"><div role="dialog" aria-labelledby="ct"><h2 id="ct">Cookies</h2>
+  <p>We use cookies to run this site.</p>
+  <button type="button" id="accept">Accept all</button>
+  <button type="button" id="reject">Reject all</button>
+  <button type="button" id="settings" hidden>Settings</button>
+  <p id="cookie_note" role="status"></p></div></div>
+<main>
+<h1>Office Assistant at Example Corp</h1>
+<p id="progress" aria-live="polite"></p>
+
+<section id="signin" hidden><h2>Sign in</h2>
+  <label for="si_email">Email</label><input id="si_email" type="email">
+  <label for="si_pw">Password</label><input id="si_pw" type="password">
+  <p><button type="button" id="si_go">Sign in</button></p></section>
+
+<section id="captcha" hidden><h2>Security check</h2>
+  <div class="box" role="group" aria-labelledby="cap_t"><p id="cap_t">Please confirm you are human</p>
+    <label><input type="checkbox" id="cap_box"> I'm not a robot</label></div></section>
+
+<form id="f" novalidate hidden>
+  <section data-step="1"><h2 tabindex="-1">Step 1: About you</h2>
+    <p>Referral code (in a frame)</p>
+    <iframe id="frame" title="Referral code"></iframe>
+    <input type="hidden" name="frame_code">
+    <div id="open_host"></div>
+    <div id="closed_host"></div>
+    <p><button type="button" class="fwd">Next</button></p></section>
+  <section data-step="2" hidden><h2 tabindex="-1">Step 2: Contact</h2>
+    <label for="email">Email</label><input id="email" name="email" type="email" value="maya.testerson@example.org">
+    <p><a id="policy" target="_blank">Read the policy</a></p>
+    <p><button type="button" class="fwd" aria-label="Submit">Next</button></p></section>
+  <section data-step="3" hidden><h2 tabindex="-1">Step 3: Final question</h2>
+    <label for="why">Why do you want this job?</label><textarea id="why" name="why"></textarea>
+    <p><button type="submit" id="final">Submit</button></p></section>
+  <input type="hidden" name="cookie" value="">
+</form>
+<div id="confirm" tabindex="-1" hidden><h2>Application received</h2><p>Confirmation number: <span id="number"></span></p></div>
+<p id="status" role="alert"></p>
+</main>
+<script>
+const params = new URLSearchParams(location.search), fault = params.get('fault');
+const q = fault ? '?fault=' + encodeURIComponent(fault) : '';
+const second = 'http://localhost:' + (+location.port + 1);
+const $ = id => document.getElementById(id);
+const f = $('f'), sections = [...f.querySelectorAll('section')];
+let dirty = false, cur = 0, frameValue = '';
+
+document.getElementById('frame').src = second + '/h/frame.html';
+$('policy').href = second + '/h/policy.html';
+addEventListener('message', e => { if (e.origin === second && e.data && 'frameValue' in e.data) { frameValue = e.data.frameValue; dirty = true; } });
+addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+f.addEventListener('input', () => dirty = true);
+
+$('open_host').attachShadow({mode: 'open'}).innerHTML =
+  '<label>Preferred name <input id="shadow_first"></label><label>City <input id="shadow_city"></label>';
+const closedRoot = $('closed_host').attachShadow({mode: 'closed'});
+closedRoot.innerHTML = '<div class="box"><label>Anything else to add? (optional) <input id="closed_note"></label></div>';
+const openRoot = $('open_host').shadowRoot;
+
+function cookie(choice) { f.elements.cookie.value = choice; $('cookie').hidden = true; }
+$('accept').onclick = () => cookie('accept');
+$('reject').onclick = () => cookie('reject');
+$('settings').onclick = () => $('cookie_note').textContent = 'Cookie settings are not available on this page.';
+if (fault === 'cookie_no_reject') { $('reject').hidden = true; $('settings').hidden = false; }
+
+function show(n) {
+  cur = n;
+  sections.forEach((s, i) => s.hidden = i !== n);
+  $('progress').textContent = `Step ${n + 1} of 3`;
+  sections[n].querySelector('h2').focus();
+}
+function start() { $('signin').hidden = $('captcha').hidden = true; f.hidden = false; show(0); }
+f.querySelectorAll('.fwd').forEach(b => b.onclick = () => show(cur + 1));
+if (fault === 'sign_in') {
+  $('signin').hidden = false;
+  $('si_go').onclick = () => { if ($('si_email').value && $('si_pw').value) start(); };
+} else if (fault === 'captcha') {
+  $('captcha').hidden = false;
+  $('cap_box').onchange = e => { if (e.target.checked) start(); };
+} else start();
+
+f.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!confirm('Submit your application?')) return;
+  const fields = Object.fromEntries(new FormData(f));
+  Object.assign(fields, {
+    frame_code: frameValue,
+    shadow_first: openRoot.getElementById('shadow_first').value,
+    shadow_city: openRoot.getElementById('shadow_city').value,
+    closed_note: closedRoot.getElementById('closed_note').value,
+  });
+  const r = await fetch('/h/submit' + q, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(fields)});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok || !body.confirmation) { $('status').textContent = 'Submission failed.'; return; }
+  dirty = false; f.hidden = true; $('progress').hidden = true;
+  $('number').textContent = body.confirmation;
+  $('confirm').hidden = false; $('confirm').focus();
+});
+</script>
+</body></html>
