@@ -361,22 +361,26 @@ class Application:
         self.commands.busy = self.window.run_active = True
         self.window.set_status("Applying")
         try:
-            self._job(a.value)
+            while self._job(a.value) and not self.commands.stopped:
+                self.say("I am starting the application over from the job link.")
+                self.commands.reset_for_job()
         except Exception as e:  # Playwright's text can hold values, so only the type is said
             self.say(f"The browser part failed ({type(e).__name__}). The application stopped.")
         finally:
             self.commands.busy = self.window.run_active = False
         self._tell_receipt(self._run_folders() - before)
 
-    def _job(self, url):
+    def _job(self, url) -> bool:
+        """One try. True if the browser was lost, so the application must start over."""
         for name in ("DEBUG", "PWDEBUG"):  # Playwright's debug output prints what is typed
             os.environ.pop(name, None)
         host = urlsplit(url).hostname
         with sync_playwright() as p:
             browser = self._launch(p)
             if browser is None:
-                return self.say("I couldn't open a browser, so I can't apply. "
-                                "Install the Playwright browser, Chrome or Edge.")
+                self.say("I couldn't open a browser, so I can't apply. "
+                         "Install the Playwright browser, Chrome or Edge.")
+                return False
             try:
                 context = self._context(browser, host)
                 install(context)
@@ -395,7 +399,9 @@ class Application:
                     self.announcer.stop_working()
                     if runner.profile != self.profile:
                         self._save_profile(runner.profile)
-                self._offer_sign_in(context, host, runner)
+                if not runner.lost:
+                    self._offer_sign_in(context, host, runner)
+                return runner.lost
             finally:
                 self.commands.kill = None
                 try:

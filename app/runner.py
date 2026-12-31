@@ -30,8 +30,8 @@ from app.storage import StorageError
 from app.user_profile import (InputError, SavedAnswer, can_save_answer, check_resume, clean_email,
                               clean_job_url, clean_month, clean_phone, clean_required, get_value,
                               reject_forbidden)
-from app.verifier import (PRIVATE_NOW, file_lines, received_lines, user_enters_state, value_now, verify_advance,
-                          verify_field, verify_submission)
+from app.verifier import (PRIVATE_NOW, file_lines, received_lines, review_differences, user_enters_state,
+                          value_now, verify_advance, verify_field, verify_submission)
 
 NORMAL, ENTERS = Sensitivity.NORMAL, Sensitivity.USER_ENTERS
 
@@ -188,6 +188,12 @@ def _words(label):
     return re.sub(r"\d+", "", label)
 
 
+def _spoken(record):
+    """An answer as it is read out. Only a file is cut to its name: dates and links have slashes too."""
+    value = str(record["value"])
+    return os.path.basename(value) if record["field"].kind == "file" else value
+
+
 def _key(page_no, f):
     return f"{page_no} {f.frame_path} {f.locator} {f.kind} {_words(f.label)}"
 
@@ -219,6 +225,7 @@ def kill_switch(browser):
 class Runner:
     def __init__(self, page, *, url, profile, config, prompt, announcer, log, adapter=None,
                  commands, test_mode=False, switch=None, voice=None, receipts=None):
+        self.lost = False  # the browser closed or crashed: the application starts over
         self.page, self.profile, self.config = page, profile, config
         self.prompt, self.announcer, self.log, self.adapter = prompt, announcer, log, adapter
         self.commands, self.test_mode = commands, test_mode
@@ -436,8 +443,7 @@ class Runner:
     def _interruptions(self, info):
         it = self._it
         if it.closed:
-            self._say("The browser closed or stopped responding. Start again from the job link.")
-            raise _Stop
+            raise PlaywrightError("closed")
         if self._banners.get(self._n, 0) < 2:  # a banner that stays up must not loop
             pressed = it.cookie_banner(info)
             self._check()
@@ -633,6 +639,8 @@ class Runner:
         except StorageError as e:
             self._end(f"{e} I am stopping.")
         except PlaywrightError:  # its text can hold page values, so it is dropped
+            # only once the user has been asked something, so a restart can't loop on its own
+            self.lost = not self.commands.stopped and bool(self.state.company)
             self._end("Stopped." if self.commands.stopped else "The browser closed or stopped responding.")
         except Exception as e:  # only the type is said: the text could hold a value
             self._end(f"Something went wrong inside the app ({type(e).__name__}). I am stopping.")
@@ -882,7 +890,7 @@ class Runner:
                 if keep:
                     return self._keep(f, f.current_value, "site_prefill")
             else:
-                seen = verify_field(self.page, f, value, timeout=self.config.time_limits.field_fill_s,
+                seen = verify_field(self.page, f, value, timeout=self._limit(f),
                                     should_stop=self.commands.should_stop)
                 self._check()
                 if seen.status == "verified":
@@ -940,6 +948,10 @@ class Runner:
         right = self._yes(f"I couldn't confirm {f.label}. Check it in the browser. Is it right?")
         self._record(f, "confirmed_by_user" if right else "failed", by, value)
 
+    def _limit(self, f):
+        limits = self.config.time_limits
+        return limits.upload_s if f.kind == "file" else limits.field_fill_s
+
     def _enter(self, f, value, by, info):
         """Fill and verify, once more if needed. Returns "verified" or why not."""
         reason, already = "failed", []
@@ -966,7 +978,7 @@ class Runner:
                     break
                 continue
             self._move(S.VERIFYING)
-            result = verify_field(self.page, f, value, timeout=self.config.time_limits.field_fill_s,
+            result = verify_field(self.page, f, value, timeout=self._limit(f),
                                   attempts=attempt, answered_by=by, should_stop=self.commands.should_stop,
                                   already=already)
             self._check()
@@ -979,7 +991,7 @@ class Runner:
 
     def _keep(self, f, value, by):
         """A value already on the page. Only the verifier says whether it holds up."""
-        result = verify_field(self.page, f, value, timeout=self.config.time_limits.field_fill_s,
+        result = verify_field(self.page, f, value, timeout=self._limit(f),
                               should_stop=self.commands.should_stop)
         self._check()
         status = result.status
@@ -1156,7 +1168,7 @@ class Runner:
     def _summary(self, info, records):
         filled = [r for r in records if r["by"] == "profile" and r["status"] in _GOOD]
         groups = dict.fromkeys(_GROUP_NAMES[re.split(r"[.\[]", r["source"])[0]] for r in filled if r["source"])
-        answers = [(r["label"], None if r["private"] else os.path.basename(str(r["value"])))
+        answers = [(r["label"], None if r["private"] else _spoken(r))
                    for r in records if r["by"] != "profile" and r["status"] in _GOOD]
         blanks = [r["label"] for r in records if r["status"] == "skipped"]
         unsure = [f"{r['label']} is not confirmed." for r in records if r["status"] not in (*_GOOD, "skipped")]
@@ -1319,7 +1331,7 @@ class Runner:
 
     def _review(self):
         for r in self._done.values():
-            value = os.path.basename(str(r["value"])) if r["value"] else "blank"
+            value = _spoken(r) if r["value"] else "blank"
             if r["value"] is None and r["status"] == "confirmed_by_user":
                 value = "entered by you"
             self._say(f"{r['label']}: {value}.")
@@ -1348,6 +1360,16 @@ class Runner:
             self._review()
         return self._yes(text, default_focus="review")
 
+    def _compare_review(self):
+        answers = [r for r in self._done.values() if r["value"] is not None and r["status"] in _GOOD
+                   and not r["typed"] and r["field"].kind != "checkbox"]
+        for r, shown in review_differences(self.page, answers):
+            if r["private"] or self.private_entered:
+                self._say(f"The review page shows a different answer for {r['label']}. Check it in the browser.")
+            else:
+                self._say(f"The review page shows {shown or 'nothing'} for {r['label']}. "
+                          "That is not the answer I have.")
+
     def _submit(self, info, control):
         self._prove(info)
         self._to_reading()  # an earlier question on this page leaves the state waiting
@@ -1358,6 +1380,8 @@ class Runner:
         if control.role != "submit" or onward or info.step and info.total and info.step < info.total:
             self._say(self._summary(info, [r for r in self._done.values()
                                            if r["page"] == self._n and r["status"] in (*_GOOD, "skipped")]))
+        if info.page_type == "review":
+            self._compare_review()
         yes = self._approve_submit(info, control)
         if self.commands.change or not yes:
             self._move(S.READING)

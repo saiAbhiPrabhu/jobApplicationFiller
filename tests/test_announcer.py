@@ -161,8 +161,10 @@ def test_routine_waits_up_to_3s_while_speaking_then_sends():
     ticks = itertools.count()
     out, a = ann(clock=lambda: next(ticks) * 1.0)  # each clock read is one second
     out.speaking = True
+    began = next(ticks)
     a.say("late")
     assert out.wait_for(1)  # sent anyway after the 3 s limit
+    assert next(ticks) - began > 3
     assert out.calls[0] == ("speak", "late")
     a.close()
 
@@ -336,7 +338,6 @@ def test_close_ends_thread_and_is_repeatable():
     a.close()
     assert not a._thread.is_alive()
     a.close()
-    assert threading.active_count() >= 1
 
 
 # ---- templates ----

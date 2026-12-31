@@ -15,7 +15,6 @@ from app.reader import (
 from app.schemas import Result, Sensitivity
 
 _MS = 800
-_UPLOAD_LIMIT = 30.0
 _NOTHING_HAPPENED = 5.0
 
 # Returns two booleans only, so it is safe for fields the user enters.
@@ -133,6 +132,64 @@ def _matches(loc, field, now, others, intended) -> bool:
     return _squash(want) == _squash(got)
 
 
+_MONTH_NAMES = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+
+
+def _date_numbers(text):
+    text = re.sub(r"[a-z]+", lambda m: f" {_MONTH_NAMES.index(m[0][:3]) + 1} " if m[0][:3] in _MONTH_NAMES else " ",
+                  text.lower())
+    return {int(n) for n in re.findall(r"\d+", text)}
+
+
+def _shown_same(field, want, shown) -> bool:
+    """Is this answer what a review page shows? Sites reformat, so this is looser than a field check."""
+    w, s = (" ".join(re.sub(r"[\W_]+", " ", t).casefold().split()) for t in (want, shown))
+    if w and f" {w} " in f" {s} " or _link(want).casefold() == _link(shown).casefold():
+        return True
+    if field.kind == "date" or re.fullmatch(r"\d{4}-\d{2}(-\d{2})?", want):
+        have = _date_numbers(shown)  # the site may leave out the day
+        return bool(have) and max(have) > 31 and have <= _date_numbers(want)
+    if re.search(r"\b(phone|mobile|tel\w*)\b", f"{field.label} {field.autocomplete}", re.I):
+        return _same_phone(want, shown, False)
+    return resolve_option(want, [shown]) is not None
+
+
+def review_differences(page, answers) -> list[tuple]:
+    """(answer, what the review page shows) for each answer shown differently. answers: dicts with
+    label, value and field. An answer the page does not show is left out."""
+    lines = []
+    for frame in page.frames:
+        try:
+            text = frame.locator("body").inner_text(timeout=_MS)
+        except PlaywrightError:
+            continue
+        lines += [t for t in map(_squash, re.split(r"[\n\t]+", text)) if t and t.lower() not in ("edit", "change")]
+
+    def name(text):
+        return _squash(text).rstrip(" *:").casefold()
+
+    labels, shown = {name(a["label"]) for a in answers}, {}
+    for i, line in enumerate(lines):
+        head, _, tail = line.partition(":")
+        label = next((x for x in (name(line), name(head)) if x in labels), None)
+        if label is None:
+            continue
+        value = tail.strip()
+        if not value and i + 1 < len(lines) and name(lines[i + 1].partition(":")[0]) not in labels:
+            value = lines[i + 1]
+        shown.setdefault(label, []).append(value)
+    everything = _squash(" ".join(lines))
+    out = []
+    for a in answers:
+        seen, want = shown.get(name(a["label"])), str(a["value"])
+        if a["field"].kind == "file":
+            want = os.path.basename(want)
+        if seen and not any(_shown_same(a["field"], want, s) for s in seen) and not (
+                len(want) > 40 and _squash(want) in everything):  # a long answer runs over several lines
+            out.append((a, seen[0]))
+    return out
+
+
 def _frame(page, field):
     frame = page.main_frame
     for i in field.frame_path:
@@ -153,7 +210,7 @@ def file_lines(page, field, path) -> list[str]:
         return []
 
 
-def verify_field(page, field, intended, *, timeout=5.0, attempts=1, answered_by=None,
+def verify_field(page, field, intended, *, timeout=None, attempts=1, answered_by=None,
                  should_stop=lambda: False, already=()) -> Result:
     """already: for a file, what file_lines gave before the upload."""
     def result(status, *evidence):
@@ -164,8 +221,8 @@ def verify_field(page, field, intended, *, timeout=5.0, attempts=1, answered_by=
         return result("could_not_confirm")
     try:
         if field.kind == "file":
-            return _verify_upload(page, field, str(intended), max(timeout, _UPLOAD_LIMIT), should_stop, result, already)
-        end = time.monotonic() + timeout
+            return _verify_upload(page, field, str(intended), timeout or 30.0, should_stop, result, already)
+        end = time.monotonic() + (timeout or 5.0)
         find(page, field).evaluate_all("els => { if (els[0]) { els[0].focus(); els[0].blur(); } }")
         # a script can clear a value without touching the DOM, so give it the 500 ms first
         page.wait_for_timeout(500)

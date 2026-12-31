@@ -172,16 +172,14 @@ def test_form_f_lost_value(page, srv):
 
 
 @pytest.mark.parametrize("fault,status", [("", "verified"), ("upload_fail", "failed")])
-def test_form_f_upload(page, srv, resume, monkeypatch, fault, status):
-    monkeypatch.setattr(verifier, "_UPLOAD_LIMIT", 6.0)
+def test_form_f_upload(page, srv, resume, fault, status):
     f_step(page, srv, 2, fault)
-    assert fill_verify(page, "Resume", resume).status == status
+    assert fill_verify(page, "Resume", resume, timeout=6.0).status == status
 
 
-def test_upload_with_nothing_shown_is_not_proof(page, resume, monkeypatch):
-    monkeypatch.setattr(verifier, "_UPLOAD_LIMIT", 2.0)
+def test_upload_with_nothing_shown_is_not_proof(page, resume):
     page.set_content("<form><label>Resume <input type=file></label></form>")
-    r = fill_verify(page, "Resume", resume, timeout=1.0)
+    r = fill_verify(page, "Resume", resume, timeout=2.0)
     assert r.status == "could_not_confirm"
     page.set_content("""<form><div><input type=file aria-label=Resume
       onchange="this.nextElementSibling.textContent='Upload complete'"><span></span></div></form>""")

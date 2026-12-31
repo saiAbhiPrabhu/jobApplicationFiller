@@ -159,10 +159,12 @@ def test_browser_closed_during_a_run(tmp_path, srv):
         window.program.runner.page.context.browser.close()
         return True
 
-    window = Window(["Apply to a job"], [link(srv), ("Do you want to continue?", close)])
+    window = Window(["Apply to a job"], [
+        link(srv), ("Is that right?", lambda: not window.said("browser closed")), ("Do you want to continue?", close)])
     work(program(tmp_path, window))
     assert window.said("browser closed") and sent(srv) == []
     assert window.asked[-1] == "What would you like to do?"
+    assert window.said("starting the application over") == 1
 
 
 @pytest.mark.parametrize("where", ["run", "launch"])

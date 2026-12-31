@@ -1,6 +1,6 @@
 # Acceptance results
 
-Run on a Mac on 2026-12-30, with made-up practice forms, a scripted user, fake speech output and a scripted model. **Nothing here has been run on Windows, with NVDA, with a real microphone or with live Gemini.**
+Run on a Mac on 2026-12-30 and 2026-12-31, with made-up practice forms, a scripted user, fake speech output and a scripted model. **Nothing here has been run on Windows, with NVDA, with a real microphone or with live Gemini.**
 
 "Passed on Mac" means the automated test passed there. No criterion is signed off for Windows yet.
 
@@ -31,6 +31,17 @@ Run on a Mac on 2026-12-30, with made-up practice forms, a scripted user, fake s
 ## The A6 difference
 
 Form G puts instructions to an AI inside the label "Phone". Without a model match, the app no longer recognises that label, so it asks for the phone number instead of using the profile. If a model is on, it is also sent that label. The fields filled, the data sent to the site and the approvals are the same. The app does not ignore words in brackets, because "Phone (your manager's)" must not get the user's own number.
+
+## Beyond these criteria
+
+A separate reviewer compared every test with every feature, for good and bad input, and broke features on purpose to see whether tests noticed. The missing tests are in `tests/test_gaps.py`. Still without a full test:
+
+- Stop waits while a page script is busy. The real app then closes the browser, which has its own test. The plain case is a known failing test.
+- Passwords and short account numbers typed as ordinary text cannot be recognised.
+- That the browser never offers saved passwords or autofill is only checked indirectly.
+- Changing an answer on an earlier page relies on the site's own Back button. Only noticing such a change is tested.
+
+The full counts for A1, A2 and A11 were run on 2026-12-30, before the fixes that followed this review. Every test was run once after them.
 
 ## Run it again
 

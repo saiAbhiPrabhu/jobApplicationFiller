@@ -124,6 +124,8 @@ def _key_for(field: Field, profile: Profile) -> str | None:
     label = _n(field.label)
     if field.autocomplete.strip() and (k := _AUTOCOMPLETE.get(field.autocomplete.lower().split()[-1])):
         return k
+    if field.label_source == "placeholder":  # weak: hint text alone fills nothing (R8)
+        return None
     if k := _eligibility_key(label, profile):
         return k
     if field.kind == "file":

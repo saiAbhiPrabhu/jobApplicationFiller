@@ -21,7 +21,6 @@ class TimeLimits(Strict):
     submit_confirm_s: int = PField(30, gt=0)
     model_call_s: int = PField(20, gt=0)
     model_retries: int = PField(1, ge=0, le=3)
-    settle_ms: int = PField(500, gt=0)
     max_pages: int = PField(30, gt=0)
 
 

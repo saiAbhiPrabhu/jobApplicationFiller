@@ -288,7 +288,7 @@ def test_prefilled_value_that_differs_is_the_users_choice(page, srv, tmp_path):
     prompt = replies([("Which one should I keep", "Mya")])
     runner, _, _ = make(page, small(page, srv, value="Mya"), tmp_path, prompt)
     assert runner.run().state == State.SUBMITTED
-    assert page.evaluate("1") == 1 and len(sent(srv)) == 1
+    assert len(sent(srv)) == 1
     assert sent(srv)[0]["fields"] == {"first_name": "Mya"}
 
 

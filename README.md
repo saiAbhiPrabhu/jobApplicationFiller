@@ -68,6 +68,7 @@ Please read these before using the app on a real application.
 - If a page does not show the name of an uploaded file, the app waits up to 60 seconds, then asks you to check the file.
 - Some real confirmations are reported as unclear, such as unusual wording or a language other than English. The app then warns you before applying to that job again.
 - A private number with no useful label is recognised by its shape. This can miss one split over two boxes, or over boxes that are not next to each other.
+- A password or a short account number typed as an ordinary answer or profile entry cannot be recognised, so it would be saved. Never type one into the app.
 - Text inside pictures cannot be read, so it cannot be hidden in receipt pictures.
 - Some hidden trap fields, such as one covered by something else, can look like real fields.
 - An invented job title in lowercase can get past the check on drafted answers. Listen to the whole draft.
@@ -82,6 +83,8 @@ Please read these before using the app on a real application.
 - Demographic, criminal history and date of birth answers are asked each time and never saved.
 - Sign-ins keep cookies only, for the exact site of the job link, and only after a yes.
 - If the app cannot tell when Windows locks, it will not apply.
+- If the browser closes or crashes, the app starts the application again from the job link by itself. Answer no, or press Stop, to end it.
+- If hint text inside an empty box is its only label, the app asks you instead of using your profile.
 - If an application is interrupted, it starts again from the job link. The app warns you if that job was submitted or may have been.
 
 ## For developers

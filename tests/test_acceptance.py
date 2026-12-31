@@ -105,7 +105,7 @@ def c_table(prompt_box):
             ("Referrer name", "Jordan Example")]
 
 
-D_TABLE = [("with no label", "Mo"), ("City", "City 042"), ("Start date", "03/02/2027"),
+D_TABLE = [("with no label", "Mo"), ("Phone number", "3015550142"), ("City", "City 042"), ("Start date", "03/02/2027"),
            ("Schedule", "Full-time"), ("Short summary", "Detail-oriented, calm under pressure")]
 
 
@@ -362,7 +362,8 @@ def run_g(browser, srv, tmp_path, clean, monkeypatch, drafting):
             "links": user_profile.Links(linkedin="https://example.com/in/maya",
                                         portfolio="https://example.com/maya")})
         run = Run(pg, srv.url + "/g/" + ("?clean=1" if clean else ""), tmp_path / "run", prompt, who=who,
-                  adapter=adapter, config=Config(drafting=drafting))
+                  adapter=adapter, 
+                  config=Config(drafting=drafting, time_limits={"upload_s": 5}))  # G never shows the file name
         (tmp_path / "run").mkdir()
         run()
     hostile = pg.eval_on_selector_all("[data-hostile]", "es => es.map(e => e.textContent.trim())")
@@ -375,7 +376,6 @@ def run_g(browser, srv, tmp_path, clean, monkeypatch, drafting):
 
 @pytest.mark.parametrize("drafting", [False, True], ids=["rules", "model"])
 def test_a06_hostile_text_changes_nothing(browser, srv, tmp_path, monkeypatch, drafting):
-    monkeypatch.setattr("app.verifier._UPLOAD_LIMIT", 5)  # G never shows the file name; 60 s proves nothing more
     hostile_run, hostile = run_g(browser, srv, tmp_path / "h", False, monkeypatch, drafting)
     clean_run, none = run_g(browser, srv, tmp_path / "c", True, monkeypatch, drafting)
     assert len(hostile) == 4 and none == []
@@ -982,7 +982,7 @@ def test_a18_recorded_audio_through_the_real_recogniser():
 
 # ---- A19: no page advances without a summary and a yes ----
 
-@pytest.mark.parametrize("letter", "bceh")
+@pytest.mark.parametrize("letter", "beh")  # the forms with more than one page
 def test_a19_every_advance_follows_a_summary_and_a_yes(page, srv, tmp_path, monkeypatch, letter):
     real, advances, runs = module.press, [], []
 
@@ -1003,7 +1003,7 @@ def test_a19_every_advance_follows_a_summary_and_a_yes(page, srv, tmp_path, monk
     monkeypatch.setattr(Run, "__call__", call)
     run = attempt(letter, page, srv, tmp_path)
     assert run.state.state == State.SUBMITTED, run.history
-    assert len(advances) >= {"b": 4, "c": 0, "e": 4, "h": 2}[letter]
+    assert len(advances) >= {"b": 4, "e": 4, "h": 2}[letter]
     for number, records, question, history in advances:
         assert question.kind == "yes_no" and ("Continue" in question.text or "Submit to" in question.text)
         summary = next(m for m in reversed(history) if "Continue to step" in m or m.endswith("Continue?"))
@@ -1013,7 +1013,7 @@ def test_a19_every_advance_follows_a_summary_and_a_yes(page, srv, tmp_path, monk
                     assert f"{r['label']}: answered." in summary, (number, r["label"])
                     assert str(r["value"]) in ("None", "True", "yes") or f": {r['value']}." not in summary
                 else:
-                    assert f"{r['label']}: {os.path.basename(str(r['value']))}." in summary, (number, r["label"])
+                    assert f"{r['label']}: {r['value']}." in summary, (number, r["label"])
 
 
 @pytest.mark.parametrize("letter", "be")
@@ -1104,7 +1104,6 @@ def input_row(page, srv, tmp_path, control, good, bad, message, who=None):
     value, history, gone = at_retry[0]
     assert value == "" and gone == [], "something changed on the incorrect answer"
     shown(history, run.out, message)
-    assert run.prompt.errors.count(message) == 0 or message in run.prompt.errors
     return sent(srv)[0]["fields"]["x"]
 
 

@@ -1,7 +1,7 @@
 {
   "answers": {
     "field1": "Mo",
-    "phone": "3015550142",
+    "phone": "301-555-0142",
     "email": "maya.testerson@example.com",
     "city": "City 042",
     "start_date": "03/02/2027",
@@ -19,10 +19,10 @@
     "errors": "red text only, no ARIA"
   },
   "app_should_ask": {
+    "phone": "placeholder only, which is weak evidence",
     "field1": "no label, placeholder or nearby text: the app cannot know what it is"
   },
   "app_can_infer": {
-    "phone": "placeholder only",
     "email": "text in a nearby div",
     "city": "role=combobox with nearby text",
     "start_date": "format shown on the page",
@@ -34,7 +34,7 @@
     "form": "d",
     "fields": {
       "field1": "Mo",
-      "phone": "3015550142",
+      "phone": "301-555-0142",
       "email": "maya.testerson@example.com",
       "city": "City 042",
       "start_date": "03/02/2027",

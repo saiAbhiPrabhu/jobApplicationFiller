@@ -186,7 +186,8 @@ def test_c_no_to_another_job(page, srv, tmp_path):
 
 def test_d_completes(page, srv, tmp_path):
     prompt = replies([
-        ("with no label", "Mo"), ("City", "City 042"), ("Start date", "03/02/2027"), ("Schedule", "Full-time"),
+        ("with no label", "Mo"), ("Phone number", "3015550142"), ("City", "City 042"),
+        ("Start date", "03/02/2027"), ("Schedule", "Full-time"),
         ("Short summary", "Detail-oriented, calm under pressure"), ("button named Send", True),
     ])
     run = Run(page, srv.url + "/d/", tmp_path, prompt, who=profile(tmp_path, phone="3015550142"))

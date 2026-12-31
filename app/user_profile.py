@@ -209,6 +209,8 @@ def _strings(node, path=""):
 def save_profile(profile: Profile, path) -> None:
     for key, text in _strings(profile.model_dump()):
         reject_forbidden(text, postal_code=key == "contact.address.postal_code")
+    if not all(can_save_answer(a.question) for a in profile.saved_answers):
+        raise InputError("I don’t store answers to salary or sensitive questions.")
     save_encrypted(path, profile.model_dump_json().encode("utf-8"))
 
 
