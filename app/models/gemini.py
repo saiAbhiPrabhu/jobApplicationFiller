@@ -13,7 +13,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, TypeAdapter
 
-from app.models.base import ModelReply, parse_reply
+from app.models.base import DRAFT_RULES, ModelReply, parse_reply
 from app.schemas import ControlLabel, Draft, Match
 
 _BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -67,11 +67,11 @@ class GeminiAdapter:
         self._http, self._get_key = http or _urllib_post, get_key or _read_key
 
     def estimate_cost(self, request: BaseModel) -> Decimal:
-        tokens_in = len(request.model_dump_json()) // 4 + 100
+        tokens_in = len(request.model_dump_json()) // 4 + 300  # room for the system prompt and schema
         tokens_out = 60 * len(getattr(request, "fields", [None] * 8))
         return (tokens_in * self.price_in + tokens_out * self.price_out) / 1_000_000
 
-    def _run(self, request, tp, extra_parts=()):
+    def _run(self, request, tp, extra_parts=(), rules=""):
         try:
             key = self._get_key()
         except Exception:  # keyring backends can fail in many ways; the message might name the key
@@ -79,7 +79,7 @@ class GeminiAdapter:
         if not key:
             return ModelReply(error="auth")
         body = json.dumps({
-            "systemInstruction": {"parts": [{"text": _SYSTEM}]},
+            "systemInstruction": {"parts": [{"text": f"{_SYSTEM} {rules}".strip()}]},
             "contents": [{"role": "user", "parts": [{"text": request.model_dump_json(exclude={"image_png"})}, *extra_parts]}],
             "generationConfig": {
                 "responseMimeType": "application/json",
@@ -117,7 +117,7 @@ class GeminiAdapter:
         return self._run(request, ControlLabel, [image])
 
     def draft_answer(self, request):
-        return self._run(request, Draft)
+        return self._run(request, Draft, rules=DRAFT_RULES)
 
 
 ADAPTER = GeminiAdapter

@@ -130,3 +130,23 @@ def test_only_adapter_files_name_a_provider():  # A21
     bad = [str(p.relative_to(app)) for p in app.rglob("*.py")
            if "models" not in p.relative_to(app).parts[:1] and _PROVIDER.search(p.read_text())]
     assert bad == []
+
+
+def test_drafting_rules_are_in_the_system_prompt_only():
+    sent = []
+
+    def http(url, headers, body, timeout):
+        sent.append(json.loads(body))
+        return 500, b""
+
+    gem(http).draft_answer(DraftRequest(field_id="f1", question="Why us?", profile_keys=[], job_post="JOBTEXT"))
+    gem(http).match_fields(REQ)
+    draft, match = ([b[k]["parts"][0]["text"] if k == "systemInstruction" else b[k][0]["parts"][0]["text"]
+                     for k in ("systemInstruction", "contents")] for b in sent)
+    assert "word for word" in draft[0] and "JOBTEXT" not in draft[0]
+    assert "word for word" not in draft[1] and "JOBTEXT" in draft[1]
+    assert "word for word" not in match[0]
+
+
+def test_estimate_works_with_real_picture_bytes():
+    assert gem(None).estimate_cost(LabelRequest(field_id="f1", image_png=b"\x89PNG\xff\xfe")) > 0
