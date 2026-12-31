@@ -62,7 +62,8 @@ def classify(label, *, name="", autocomplete="", input_type="", pattern="", near
         for cls, reason, rx in _RULES:
             if _RANK[cls] > _RANK[best[0]] and rx.search(text):
                 best = (cls, f"rule:{reason}")
-    if best[0] is NORMAL and not any(own):
+    # a code name such as "field1" tells the user nothing, so it does not count as a label
+    if best[0] is NORMAL and not (own[0] or own[2] or _norm(nearby)):
         return DECIDES, "unclear:no_label"
     return best
 

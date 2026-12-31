@@ -248,3 +248,8 @@ def test_nearby_text_counts_unless_the_label_is_plainly_ordinary():
     assert classify("Phone *", nearby=note)[0] == S.NORMAL
     assert classify("Number", nearby=note)[0] == S.USER_ENTERS
     assert classify("Phone", name="ssn", nearby=note)[0] == S.USER_ENTERS
+
+
+def test_a_code_name_alone_is_unclear():
+    assert classify("", name="field1") == (S.USER_DECIDES, "unclear:no_label")
+    assert classify("", name="x", autocomplete="email")[0] == S.NORMAL
