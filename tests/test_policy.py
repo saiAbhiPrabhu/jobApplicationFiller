@@ -253,3 +253,23 @@ def test_nearby_text_counts_unless_the_label_is_plainly_ordinary():
 def test_a_code_name_alone_is_unclear():
     assert classify("", name="field1") == (S.USER_DECIDES, "unclear:no_label")
     assert classify("", name="x", autocomplete="email")[0] == S.NORMAL
+
+
+@pytest.mark.parametrize("label", ["Meeting preference", "Testing tools", "Business insurance experience",
+                                   "National parks visited", "Since when?"])
+def test_ordinary_labels_near_identity_wording_stay_normal(label):
+    assert classify(label)[0] == S.NORMAL
+
+
+@pytest.mark.parametrize("text,role", [
+    ("Send your application", "submit"), ("Con\u200btinue", "next"), ("\uff33ubmit", "submit"),
+    ("Send\u200bapplication", "submit"), ("Send a message and continue", "next"),
+])
+def test_cleaned_control_words(text, role):
+    assert classify_control(text, "", page_type="step") == role
+
+
+def test_same_typed_answers_still_match(gate):
+    answers = {"a": None, "b": True, "c": "x"}
+    token = gate.issue_submit("btn", FP, answers, user_said_yes=True)
+    gate.consume(token, "submit", "btn", FP, dict(reversed(answers.items())))

@@ -4,8 +4,12 @@ Images are held in memory and written only after every check has passed, so a re
 capture never reaches the disk. What to mask is decided inside the page, which returns
 only counts, so matched text never reaches Python.
 
-shortcut: text drawn inside images, canvas or closed shadow roots cannot be read (closed
-hosts are masked whole when app.reader.install was used); add OCR if a site needs it.
+Closed shadow roots are found through Chrome's debugging protocol: the host is masked whole,
+or no picture is saved when anything on the page or inside it may be private.
+
+shortcut: text drawn inside images or canvas cannot be read; add OCR if a site needs it.
+shortcut: movement is checked just before and after each shot, so something that jumps only
+during the shot and back is missed.
 """
 
 import html
@@ -16,6 +20,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from playwright.sync_api import Error as PlaywrightError
+
 from app import policy
 from app.reader import FieldGone, find
 from app.schemas import Sensitivity
@@ -23,8 +29,9 @@ from app.storage import atomic_write
 
 MASK_COLOR = "#FF00FF"
 _MARKER = ".accessibleapply-run"
-_SSN = re.compile(r"\b\d{3}[- ]?\d{2}[- ]?\d{4}\b")
-_SEPARATED_SSN = re.compile(r"\b\d{3}[- ]\d{2}[- ]\d{4}\b")  # keeps 9-digit job and confirmation ids
+_SEP = r"[\s.\-\u200b\u2010-\u2015\u2212]"
+_SSN = re.compile(rf"\b\d{{3}}{_SEP}{{0,5}}\d{{2}}{_SEP}{{0,5}}\d{{4}}\b")
+_SEPARATED_SSN = re.compile(rf"\b\d{{3}}{_SEP}{{1,5}}\d{{2}}{_SEP}{{1,5}}\d{{4}}\b")  # keeps 9-digit job and confirmation ids
 _ZIP4 = re.compile(r"\d{5}-\d{4}")
 _POSTAL = re.compile(r"\bzip|postal|post ?code", re.I)
 _HIDDEN_TEXT = "[number hidden]"
@@ -49,7 +56,8 @@ const norm = s => (s || "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/’/g, 
 const sensitive = s => { const t = norm(s); return !!t && rx.some(r => r.test(t)); };
 const postal = s => /\bzip|postal|post ?code/i.test(norm(s));
 const clean = s => s.replace(/[\u00a0\u2000-\u200a\u202f]/g, " ").replace(/[\u2010-\u2015\u2212]/g, "-");
-const SSN = () => /\b\d{3}[- ]?\d{2}[- ]?\d{4}\b/g;
+// dots, any space or dash, and line breaks, so side-by-side boxes and siblings are joined
+const SSN = () => /\b\d{3}[\s.\-\u200b]{0,5}\d{2}[\s.\-\u200b]{0,5}\d{4}\b/g;
 const hit = (s, isPostal) => [...clean(s || "").matchAll(SSN())]
   .some(m => !(isPostal && /^\d{5}-\d{4}$/.test(m[0])));
 const up = n => n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentElement;
@@ -117,9 +125,7 @@ for (const e of all) {
 }
 const inPostal = e => { for (let x = e; x; x = up(x)) if (postalEls.has(x)) return true; return false; };
 
-const closed = window.__jafClosed ? window.__jafClosed() : [];
-for (const h of closed) for (const e of all) if (e.localName + (e.id ? "#" + e.id : "") === h) mark(e);
-
+const boxes = [];  // text boxes in order: a number can be typed across several
 const CTRL = "input:not([type=hidden]),select,textarea,[contenteditable]:not([contenteditable=false]),"
   + "[role=textbox],[role=combobox],[role=radio],[role=checkbox]";
 for (const e of all) {
@@ -139,6 +145,15 @@ for (const e of all) {
   if (e.type === "password" || names.some(sensitive)) mark(e);
   const shown = e.localName === "select" ? [...e.selectedOptions].map(o => o.text).join(" ") : e.value;
   if (hit(shown, isP) || hit(e.getAttribute("placeholder"), isP)) { mark(e); numbers++; }
+  if (/^[\d\s.\-]+$/.test(clean(shown || ""))) boxes.push({e, v: clean(shown)});
+}
+let joined = "";
+const spans = boxes.map(b => { const start = joined.length; joined += b.v + " "; return {e: b.e, start, end: joined.length - 1}; });
+for (const m of joined.matchAll(SSN())) {
+  const hits = spans.filter(x => x.start < m.index + m[0].length && x.end > m.index);
+  if (hits.length < 2) continue;  // one box alone was judged above, with its postal exception
+  numbers++;
+  hits.forEach(x => mark(x.e));
 }
 // a checked state can be drawn on the label instead of the control
 for (const e of [...marks]) if (e.type === "radio" || e.type === "checkbox") for (const l of e.labels || []) mark(l);
@@ -164,21 +179,17 @@ for (const m of clean(text).matchAll(SSN())) {
   const end = m.index + m[0].length;
   const hits = parts.filter(x => x.start < end && x.start + x.n.data.length > m.index);
   if (!hits.length) continue;
-  let common = hits[0].p;
-  while (common && !hits.every(h => { for (let x = h.p; x; x = up(x)) if (x === common) return true; return false; }))
-    common = up(common);
   if (/^\d{5}-\d{4}$/.test(m[0])) {
     const before = text.slice(text.lastIndexOf("\n", m.index) + 1, m.index).slice(-40);
-    if (postal(before) || inPostal(common)) continue;
+    if (postal(before) || hits.some(h => inPostal(h.p))) continue;
   }
   numbers++;
-  const rects = hits.flatMap(h => {
+  for (const h of hits) {  // each piece gets its own mask, not one box around them all
     const r = document.createRange();
     r.setStart(h.n, Math.max(0, m.index - h.start));
     r.setEnd(h.n, Math.min(h.n.data.length, end - h.start));
-    return [...r.getClientRects()];
-  });
-  if (common) mark(common, rects); else unmasked++;
+    mark(h.p, [...r.getClientRects()]);
+  }
 }
 return {marked: marks.size, unmasked, numbers};
 }
@@ -227,6 +238,66 @@ attr => (function walk(n) {
   for (const e of n.children) { e.removeAttribute(attr); if (e.shadowRoot) walk(e.shadowRoot); walk(e); }
 })(document)
 """
+
+
+# Positions of the masked elements, or null while they move from frame to frame.
+_WHERE = """async els => {
+  const where = () => JSON.stringify(els.map(e => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }));
+  const first = where();
+  for (let i = 0; i < 3; i++) {
+    await new Promise(done => { requestAnimationFrame(done); setTimeout(done, 100); });
+    if (where() !== first) return null;
+  }
+  return first;
+}"""
+
+# Runs on a closed shadow root. Marks its host; true when masking the host is not enough.
+_CLOSED = """function(attr) {
+  const host = this.host, b = host.getBoundingClientRect();
+  host.setAttribute(attr, "");
+  if (this.querySelector("input,textarea,select,iframe,slot,[contenteditable],[role=textbox],[role=combobox]"))
+    return true;
+  const rects = [...this.querySelectorAll("*")].flatMap(e => e.shadowRoot ? [null] : [...e.getClientRects()]);
+  const walker = document.createTreeWalker(this, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const r = document.createRange();
+    r.selectNodeContents(n);
+    rects.push(...r.getClientRects());
+  }
+  return rects.some(r => !r || r.width > 0 && r.height > 0
+    && (r.left < b.left - 2 || r.top < b.top - 2 || r.right > b.right + 2 || r.bottom > b.bottom + 2));
+}"""
+
+
+def _mask_closed(page, attr):
+    """(closed roots found, whether any may hold something a mask on its host would miss)."""
+    found, risky = 0, False
+    for frame in page.frames:
+        try:
+            cdp = page.context.new_cdp_session(page if frame == page.main_frame else frame)
+        except PlaywrightError:
+            if frame == page.main_frame:
+                raise
+            continue  # same process as its parent, so the parent's tree holds it
+        try:
+            stack = [(cdp.send("DOM.getDocument", {"depth": -1, "pierce": True})["root"], False)]
+            while stack:
+                node, inside = stack.pop()
+                if node.get("shadowRootType") == "closed":
+                    found += 1
+                    ref = cdp.send("DOM.resolveNode", {"backendNodeId": node["backendNodeId"]})["object"]
+                    spills = cdp.send("Runtime.callFunctionOn", {
+                        "objectId": ref["objectId"], "functionDeclaration": _CLOSED,
+                        "arguments": [{"value": attr}], "returnByValue": True})["result"]["value"]
+                    risky = risky or spills or inside  # a root within a root cannot be masked
+                    inside = True
+                children = node.get("children", []) + node.get("shadowRoots", [])
+                if "contentDocument" in node:
+                    children.append(node["contentDocument"])
+                stack += [(child, inside) for child in children]
+        finally:
+            cdp.detach()
+    return found, risky
 
 
 class _Refused(Exception):
@@ -320,22 +391,39 @@ class Receipt:
             if review and r["numbers"]:  # the spec wants no image at all here, not a masked one
                 raise _Refused("This review page shows a number shaped like a Social Security number.")
             marked += r["marked"]
-        return marked, [f.locator(f"[{self._attr}]") for f in page.frames]
+        closed, risky = _mask_closed(page, self._attr)
+        if closed and (risky or fields or marked):
+            raise _Refused("Part of this page is closed to the app and it may hold private information.")
+        masks = [f.locator(f"[{self._attr}]") for f in page.frames]
+        return sum(m.count() for m in masks), masks
 
-    def _masked_shot(self, page, fields, review, take):
-        try:
-            expected, masks = self._mask(page, fields, review)
-            before = sum(m.count() for m in masks)
-            data = take(mask=masks, mask_color=MASK_COLOR, animations="disabled",
-                        caret="initial", timeout=10000)  # "hide" leaves style="" behind
-            again, masks = self._mask(page, fields, review)  # also catches content that appeared meanwhile
-            after = sum(m.count() for m in masks)
-            if not expected == before == again == after:
-                raise _Refused("The number of masked items was not the number expected.")
-            return data
-        finally:
+    def _masked_shot(self, page, fields, review, take, extra=None):
+        """extra: a page script that marks more to mask, given the marker attribute."""
+        def unmark():
             for frame in page.frames:
                 frame.evaluate(_UNMARK, self._attr)
+
+        def look():
+            unmark()  # an earlier look's mask on a closed host must not count as something private
+            if extra:
+                for frame in page.frames:
+                    frame.evaluate(extra, self._attr)
+            count, masks = self._mask(page, fields, review)
+            return count, [m.evaluate_all(_WHERE) for m in masks], masks
+
+        try:
+            for attempt in (1, 2):
+                count, where, masks = look()
+                data = take(mask=masks, mask_color=MASK_COLOR, animations="disabled",
+                            caret="initial", timeout=10000)  # "hide" leaves style="" behind
+                again, after, _ = look()  # also catches content that appeared meanwhile
+                if count == again and None not in where and where == after:
+                    return data
+            if count != again:
+                raise _Refused("The number of masked items was not the number expected.")
+            raise _Refused("Something that had to be masked kept moving.")
+        finally:
+            unmark()
 
     def _shoot(self, page, fields, review):
         attr = self._attr + "-s"

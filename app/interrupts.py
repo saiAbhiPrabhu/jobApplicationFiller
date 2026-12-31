@@ -30,7 +30,9 @@ const seen = e => e.checkVisibility({visibilityProperty: true, opacityProperty: 
   for (const el of root.querySelectorAll("*")) {
     if (el.shadowRoot) walk(el.shadowRoot);
     if (el.localName !== "form") continue;
-    const shown = [...elements.call(el)].filter(seen);
+    // form.elements leaves out image buttons, linked by nesting or by the form attribute
+    const images = [...el.getRootNode().querySelectorAll("input[type=image]")].filter(i => i.form === el);
+    const shown = [...elements.call(el), ...images].filter(seen);
     if (!shown.length) continue;
     for (const a of [el, ...shown].map((e, i) => e.getAttribute(i ? "formaction" : "action"))) {
       try { if (a) out.push(new URL(a, document.baseURI).href); } catch (e) {}
@@ -65,9 +67,11 @@ def _says(text):
 def _host(url):
     """The exact host that receives data, or None when the URL sends nothing anywhere."""
     u = urlsplit(url)
+    if u.scheme == "blob":  # blob:https://host/id belongs to that host
+        return _host(u.path)
     if u.scheme in ("http", "https"):
         return u.hostname
-    return None if u.scheme in ("", "about", "javascript", "data", "blob", "chrome-error") else u.scheme + ":"
+    return None if u.scheme in ("", "about", "javascript", "data", "chrome-error") else u.scheme + ":"
 
 
 class Interruptions:

@@ -6,7 +6,7 @@ from playwright.sync_api import Frame, JSHandle, Locator, Page, sync_playwright
 
 from app.announcer import Announcer, FakeOutput, sensitive_stop
 from app.handoff import (ALT_TAB, BACK, CONTINUE, FAILED, GO, GUARD_NOTICE, LEAVE, RESTORE, STOP, FakeSwitch,
-                         HandoffError, WindowSwitch, kind_of, private_entry)
+                         UNGUARDED, HandoffError, WindowSwitch, kind_of, private_entry)
 from app.prompts import Answer, ScriptedPrompt
 from app.reader import install, read_fields
 from app.schemas import Field
@@ -322,14 +322,14 @@ def test_enter_is_blocked_only_during_the_hand_over(page, srv):
 def test_form_submission_is_blocked(page, srv, where):
     form = ('<form id=f onsubmit="window.sent = 1"><label for=s>Social Security number</label><input id=s name=s>'
             '<button id=b>Go</button></form>')
-    page.goto(srv.url + "/e/")
-    if where == "page":
-        page.set_content(form)
-    elif where == "frame":
-        page.set_content("<iframe></iframe>")
-        page.frames[1].set_content(form)
-    else:
-        page.set_content("<div id=host></div>")
+    # served and navigated to: set_content would reopen the document and drop the early listeners
+    attr = lambda h: h.replace("&", "&amp;").replace('"', "&quot;")
+    body = {"page": form, "frame": f'<iframe srcdoc="{attr(form)}"></iframe>', "shadow": "<div id=host></div>"}[where]
+    page.context.route("**/made-up*", lambda r: r.fulfill(content_type="text/html", body=body))
+    page.goto(srv.url + "/made-up")
+    if where == "frame":
+        page.frame_locator("iframe").locator("#s").wait_for()
+    elif where == "shadow":
         page.evaluate("""h => { const r = document.getElementById('host').attachShadow({mode: 'open'});
           r.innerHTML = h; r.querySelector('form').onsubmit = () => { window.sent = 1; }; }""", form)
     frame = page.frames[1] if where == "frame" else page.main_frame
@@ -453,3 +453,37 @@ def test_window_switch(page):
     assert not WindowSwitch(page, 1, user32=User32(titles, obey=False)).to_browser()
     assert not WindowSwitch(page, 1, user32=User32({2: titles[2], 4: titles[2]})).to_browser()  # ambiguous
     assert not WindowSwitch(page, 1, user32=User32({})).to_browser()
+
+
+def test_a_page_open_before_install_is_not_handed_over(browser, srv):
+    ctx = browser.new_context()
+    pg = ctx.new_page()
+    pg.goto(srv.url + "/e/")  # already open, so the init script never ran in it
+    install(ctx)
+    try:
+        pg.set_content("<label for=s>Social Security number</label><input id=s>")
+        (ssn,), _ = read_fields(pg, "p1")
+        run = Run(pg, ssn, GO, CONTINUE)
+        assert run() == "not_confirmed"
+        assert UNGUARDED in run.texts() and not pg.evaluate("document.activeElement.id")
+        assert pg.evaluate("String(HTMLFormElement.prototype.submit)") == "function submit() { [native code] }"
+    finally:
+        ctx.close()
+
+
+def test_guard_is_idle_between_hand_overs(page, srv):
+    """Enter and submit work for the site, including handlers registered before ours could be late."""
+    page.context.route("**/made-up*", lambda r: r.fulfill(content_type="text/html", body=(
+        "<script>window.log = []; addEventListener('keydown', e => log.push(e.key), true)</script>"
+        "<form onsubmit='log.push(\"sent\"); return false'><label>Social Security number<input id=s></label></form>")))
+    page.goto(srv.url + "/made-up")
+    (ssn,), _ = read_fields(page, "p1")
+
+    def user():
+        page.keyboard.press("Enter")
+        assert page.evaluate("window.log") == []
+        return DONE
+
+    Run(page, ssn, GO, CONTINUE, user, LEAVE)()
+    page.locator("#s").press("Enter")
+    assert page.evaluate("window.log") == ["Enter", "sent"]

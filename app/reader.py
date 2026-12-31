@@ -18,6 +18,7 @@ from typing import Literal
 
 from playwright.sync_api import Error as PlaywrightError
 
+from app import guard
 from app.policy import classify, classify_control, page_fingerprint
 from app.schemas import Field, PageType, Sensitivity, Strict
 
@@ -54,13 +55,25 @@ _INIT = r"""
 
 def install(context):
     context.add_init_script(_INIT)
+    context.add_init_script(guard.INIT)
 
 
 # Helpers shared by every in-page script. No values are read here.
 _LIB = r"""
 const C = s => (s || "").replace(/\s+/g, " ").trim();
-// second privacy barrier: a number shaped like an SSN never leaves the page as page text
-const T = s => C(s).replace(/\b\d{3}[- ]?\d{2}[- ]?\d{4}\b/g, "[number hidden]");
+// privacy barrier: a number shaped like an SSN never leaves the page. Both separators or none,
+// so a ZIP+4 or a 10-digit phone number does not match.
+const flat = s => String(s || "").normalize("NFKC").replace(/[\p{Cf}\u034f\ufe00-\ufe0f]/gu, "");
+const SSN = /(?<!\d)\d{3}\s*[-.\s\u2010-\u2015\u2212]\s*\d{2}\s*[-.\s\u2010-\u2015\u2212]\s*\d{4}(?!\d)|\b\d{9}\b/g;
+const isSSN = (s, postal) => (flat(s).match(SSN) || []).some(m => !(postal && /^\d{9}$/.test(m)));
+const T = s => {
+  const c = C(s);
+  if (!isSSN(c)) return c;
+  // nine bare digits right after "confirmation number" stay: the user needs that number
+  return flat(c).replace(SSN, (m, at, all) => /^\d+$/.test(m)
+    && /(confirmation|reference)(\s*(number|code|id|no\.|#))?(\s+is)?\s*[:#]?\s*$/i.test(all.slice(0, at))
+    ? m : "[number hidden]");
+};
 const esc = s => s.replace(/["\\]/g, "\\$&");
 const parentOf = n => n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentElement;
 const SKIP = /^(input|select|textarea|button|script|style)$/i;
@@ -80,10 +93,47 @@ function textOf(n, raw) {  // no controls, editable content or error text, so no
   (function rec(x) {
     for (const c of x.childNodes) {
       if (c.nodeType === 3) s += c.data;
+      else if (c.nodeType === 1 && c.localName === "img") s += " " + c.alt + " ";
       else if (c.nodeType === 1 && !SKIP.test(c.localName) && !isEditable(c) && !isErr(c)) { rec(c); s += " "; }
     }
   })(n);
   return raw ? T(s) : T(s).replace(/\s*\*+$/, "");
+}
+function clippedAway(n, s) {  // a clip or clip-path that leaves nothing to see
+  if (/absolute|fixed/.test(s.position) && s.clip.startsWith("rect(")) {
+    const [t, r, b, l] = s.clip.slice(5, -1).split(/[ ,]+/).map(parseFloat);
+    if (r <= l || b <= t) return true;
+  }
+  const m = /^(inset|circle|ellipse|polygon)\((.*)\)/.exec(s.clipPath);
+  if (!m) return false;
+  const box = n.getBoundingClientRect(), W = box.width, H = box.height;
+  const px = (v, size) => v.endsWith("%") ? parseFloat(v) / 100 * size : /^-?[\d.]+(px)?$/.test(v) ? parseFloat(v) : NaN;
+  if (m[1] === "circle") return /^0(px|%)?(\s|$)/.test(m[2]);
+  if (m[1] === "ellipse") return /^(0(px|%)?\s|\S+\s+0(px|%)?(\s|$))/.test(m[2]);
+  if (m[1] === "inset") {
+    const v = m[2].split(" round ")[0].trim().split(/\s+/);
+    const t = v[0], r = v[1] || t, b = v[2] || t, l = v[3] || r;
+    return (t.endsWith("%") && parseFloat(t) >= 50) || px(t, H) + px(b, H) >= H || px(l, W) + px(r, W) >= W;
+  }
+  const pts = m[2].replace(/^\s*(nonzero|evenodd)\s*,/, "").split(",")
+    .map(p => p.trim().split(/\s+/)).map(([x, y]) => [px(x, W), px(y || "", H)]);
+  return Math.abs(pts.reduce((a, [x, y], i) => {
+    const [u, v] = pts[(i + 1) % pts.length]; return a + x * v - u * y; }, 0)) < 1;
+}
+// right of the first screen: parked there, unless the user can reach it by scrolling an inner area
+// or the page's own wide, normally flowing content
+function parked(el, r) {
+  const sideways = r.left + scrollX >= innerWidth, below = r.top >= innerHeight;
+  if (!sideways && !below) return false;
+  let positioned = false;
+  for (let n = el; n && !/^(html|body)$/.test(n.localName); n = parentOf(n)) {
+    const s = getComputedStyle(n);
+    if (s.position === "fixed") return true;  // never scrolls into view
+    if (n !== el && /auto|scroll/.test(s.overflowX + s.overflowY)) return false;
+    if (s.position === "absolute") positioned = true;
+  }
+  const cut = [document.documentElement, document.body].some(n => n && /hidden|clip/.test(getComputedStyle(n).overflowX));
+  return sideways && (positioned || cut);
 }
 function hidden(el) {  // true when a user could not see or use it; document coordinates only
   const r = el.getBoundingClientRect();
@@ -92,12 +142,13 @@ function hidden(el) {  // true when a user could not see or use it; document coo
   if (r.left + scrollX >= innerWidth + 2000) return true;  // pushed far right, where nobody scrolls
   const cs = getComputedStyle(el);
   if (cs.visibility !== "visible") return true;
-  if (/^rect\(0(px)?,? 0(px)?,? 0(px)?,? 0(px)?\)$/.test(cs.clip)) return true;
+  if (parked(el, r)) return true;
   for (let n = el; n; n = parentOf(n)) {
     const s = getComputedStyle(n);
     if (s.display === "none" || parseFloat(s.opacity) < 0.01) return true;
-    const ins = /^inset\(\s*([\d.]+)%/.exec(s.clipPath);
-    if ((ins && +ins[1] >= 50) || /^circle\(\s*0(px|%)?[\s)]/.test(s.clipPath)) return true;
+    if (/opacity\(\s*0(\.0*)?%?\s*\)/.test(s.filter) || clippedAway(n, s)) return true;
+    // shortcut: any negative z-index counts as behind the page; check what paints over it if a site needs one
+    if (s.position !== "static" && +s.zIndex < 0) return true;
     if (n.getAttribute("aria-hidden") === "true") return true;
     if (n !== el && /hidden|clip/.test(s.overflowX + s.overflowY)) {
       const b = n.getBoundingClientRect();
@@ -164,6 +215,68 @@ function customValue(el) {  // value of a control that is not input, select or t
 const markedRequired = el => rawLabels(el).some(t => /\*$/.test(t) || /\(required\)/i.test(t));
 """
 
+# Visible text and accessible name are collected separately; they can disagree.
+_NAMES = r"""
+const seen = new Map();
+const gone = e => { if (!seen.has(e)) seen.set(e, hidden(e)); return seen.get(e); };
+const isInputButton = e => e.localName === "input";
+function pseudo(e, which) {  // CSS generated text
+  const cs = getComputedStyle(e, which), c = cs.content;
+  if (cs.display === "none" || cs.visibility !== "visible" || !c || c === "none" || c === "normal") return "";
+  const t = [...c.matchAll(/"((?:[^"\\]|\\.)*)"|attr\(\s*([\w-]+)[^)]*\)/g)]
+    .map(m => m[2] ? e.getAttribute(m[2]) || "" : m[1].replace(/\\(.)/g, "$1")).join("").replace(/\p{Co}/gu, "");
+  return t ? " " + t + " " : "";
+}
+const labelsOf = el => [...(el.labels || [])].map(l => textOf(l)).join(" ");
+function shown(el) {
+  if (isInputButton(el)) return T((el.type === "image" ? el.alt : el.value) + " " + labelsOf(el));
+  let s = "";
+  (function rec(x) {
+    const own = x.nodeType === 1;
+    if (own) s += pseudo(x, "::before");
+    for (const c of x.childNodes) {
+      if (c.nodeType === 3) { if (!gone(own ? x : x.host)) s += c.data; }
+      else if (c.nodeType === 1 && c.localName === "img") { if (!gone(c)) s += " " + c.alt + " "; }
+      else if (c.nodeType === 1 && !/^(script|style)$/.test(c.localName)) { rec(c); s += " "; }
+    }
+    if (x.shadowRoot) rec(x.shadowRoot);
+    if (own) s += pseudo(x, "::after");
+  })(el);
+  return T(s + " " + (el.localName === "button" ? labelsOf(el) : ""));
+}
+function content(el) {  // name from content, as a screen reader would say it
+  let s = "";
+  (function rec(x) {
+    const own = x.nodeType === 1;
+    if (own) s += pseudo(x, "::before");
+    for (const c of x.childNodes) {
+      if (c.nodeType === 3) s += c.data;
+      else if (c.nodeType === 1 && !/^(script|style)$/.test(c.localName)) {
+        if (c.localName === "title") { s += " " + c.textContent + " "; continue; }  // svg
+        const cs = getComputedStyle(c);
+        if (cs.display === "none" || cs.visibility !== "visible" || c.getAttribute("aria-hidden") === "true") continue;
+        s += " " + (c.getAttribute("aria-label") || "") + " ";
+        if (c.localName === "img") s += c.alt + " "; else { rec(c); s += " "; }
+      }
+    }
+    if (x.shadowRoot) rec(x.shadowRoot);
+    if (own) s += pseudo(x, "::after");
+  })(el);
+  return T(s);
+}
+function accName(el) {
+  const R = el.getRootNode();
+  const by = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean)
+    .map(i => R.getElementById(i)).filter(Boolean)
+    .map(e => content(e) || T(e.getAttribute("aria-label"))).join(" ").trim();
+  if (by) return T(by);
+  const al = T(el.getAttribute("aria-label"));
+  if (al) return al;
+  if (isInputButton(el)) return shown(el);
+  return T(content(el) + " " + labelsOf(el)) || T(el.getAttribute("title"));
+}
+"""
+
 # Unique CSS for an element; needs `roots`, the document and every open shadow root.
 _LOCATORS = r"""
 const nested = (r, R) => { for (let x = r; x; x = x.host ? x.host.getRootNode() : null) if (x === R) return true; return false; };
@@ -177,13 +290,13 @@ function structural(el) {
   return parts.join(" > ");
 }
 function local(el, R) {  // unique id, then name plus type, then structural path
-  if (el.id) { const s = '[id="' + esc(el.id) + '"]', m = matches(R, s); if (m.length === 1 && m[0] === el) return s; }
+  if (el.id) { const s = '[id="' + esc(el.id) + '"]', m = matches(R, s); if (m.length === 1 && m[0] === el && !isSSN(s)) return s; }
   const nm = el.getAttribute("name");
   if (nm) {
     const ty = el.getAttribute("type");
     const s = el.localName + '[name="' + esc(nm) + '"]' + (ty ? '[type="' + esc(ty) + '"]' : "");
     const m = matches(R, s);
-    if (m.length === 1 && m[0] === el) return s;
+    if (m.length === 1 && m[0] === el && !isSSN(s)) return s;
   }
   return structural(el);
 }
@@ -197,7 +310,7 @@ function full(el, last) {
 
 # Pass 1: metadata only. Returns {items, closed}.
 _WALK = (
-    "() => {" + _LIB + r"""
+    "() => {" + _LIB + _NAMES + r"""
 const roots = [document], items = [];
 let sec = "", counts = {}, secIdx = 0;
 const TYPES = {checkbox: "checkbox", radio: "radio", file: "file", textarea: "long_text",
@@ -283,6 +396,17 @@ for (const it of items) {
   entries.push(it);
 }
 
+// an SSN split over three boxes: no single value has the shape
+const typed = entries.map(g => {
+  const el = g.els[0];
+  if (!["text", "long_text", "combobox", "unknown", "select"].includes(g.k)) return "";
+  return flat("value" in el && el.localName !== "div" ? el.value : el.textContent).replace(/[-.\s\u2010-\u2015]/g, "");
+});
+typed.forEach((v, i) => {
+  if (/^\d{3}$/.test(v) && /^\d{2}$/.test(typed[i + 1]) && /^\d{4}$/.test(typed[i + 2]))
+    [0, 1, 2].forEach(k => entries[i + k].private = true);
+});
+
 function containerLabel(c) {
   const R = c.getRootNode();
   const by = (c.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean)
@@ -326,13 +450,13 @@ const result = entries.map(g => {
   const L = isG ? groupLabel(g.els, nb) : labelInfo(el, nb);
   let options = [];
   if (g.k === "select") options = [...el.options].slice(0, 500).map(o => T(o.label || o.text)).filter(Boolean);
-  else if (isG) options = g.els.map(r => labelInfo(r, "").label || r.value || "");
+  else if (isG) options = g.els.map(r => labelInfo(r, "").label || T(r.value));
   else if (g.k === "combobox") options = comboOptions(el);
   const locator = isG
     ? full(el, R => {
         const s = 'input[type="radio"][name="' + esc(el.name) + '"]';
         const m = matches(R, s);
-        return m.length === g.els.length && g.els.every(e => m.includes(e))
+        return !isSSN(s) && m.length === g.els.length && g.els.every(e => m.includes(e))
           ? s : ":is(" + g.els.map(structural).join(",") + ")";
       })
     : full(el, R => local(el, R));
@@ -344,10 +468,24 @@ const result = entries.map(g => {
     described(el).filter(e => !isErr(e) && !hidden(e)).forEach(e => help.push(textOf(e)));
   const hs = el.nextElementSibling;
   if (hs && hs.matches(".hint,.help,.help-text,.form-text,small") && !isErr(hs) && !hidden(hs)) help.push(textOf(hs));
+  // everything that names the field, for classification only; the strictest one wins
+  const R = el.getRootNode();
+  const refs = ids => (el.getAttribute(ids) || "").split(/\s+/).filter(Boolean)
+    .map(i => R.getElementById(i)).filter(Boolean);
+  const also = [...refs("aria-labelledby"), ...(isG ? [] : el.labels || [])].flatMap(l => [textOf(l), T(pseudo(l, "::before") + pseudo(l, "::after"))])
+    .concat(["aria-label", "title", "placeholder", "aria-placeholder"].map(a => T(el.getAttribute(a))))
+    .filter(Boolean);
+  // an invalid field's description may repeat what was typed: skip error boxes, drop the value and digits
+  const errorIds = refs("aria-errormessage");
+  let explain = refs("aria-describedby").filter(e => !e.matches(ERR) && !errorIds.includes(e)).map(e => textOf(e));
+  if (el.getAttribute("aria-invalid") === "true")
+    explain = explain.map(t => (el.value ? t.split(C(el.value)).join(" ") : t).replace(/\d+/g, " "));
   return {
+    also, explain: explain.concat(help).filter(Boolean),
+    private: !!g.private,
     label: L.label, label_source: L.source, kind: showsDate ? "date" : g.k, options, locator, nearby: nb,
-    name: el.getAttribute("name") || "", type: el.localName === "input" ? el.type : "",
-    autocomplete: el.getAttribute("autocomplete") || "", pattern: el.getAttribute("pattern") || "",
+    name: T(el.getAttribute("name")), type: el.localName === "input" ? el.type : "",
+    autocomplete: T(el.getAttribute("autocomplete")), pattern: el.getAttribute("pattern") || "",
     required: g.els.some(e => e.required || e.getAttribute("aria-required") === "true")
       || markedRequired(isG ? (el.closest(GROUP) || el) : el),
     disabled: g.els.every(disabledOf), max_length: ml > 0 ? ml : null,
@@ -361,17 +499,19 @@ return {items: result, closed: window.__jafClosed ? window.__jafClosed() : []};
 
 # Pass 2: value and error text, run on the located elements. Never run for user_enters.
 _VALUE = (
-    "els => {" + _LIB + r"""
+    "(els, postal) => {" + _LIB + r"""
 if (!els.length) return null;
 const el = els[0];
 let value;
 if (el.type === "radio") { const c = els.find(e => e.checked); value = c ? (labelInfo(c, "").label || c.value) : ""; }
 else if (el.type === "checkbox") value = el.checked ? "checked" : "unchecked";
-else if (el.localName === "select") value = [...el.selectedOptions].map(o => T(o.label || o.text)).join(", ");
+else if (el.localName === "select") value = [...el.selectedOptions].map(o => C(o.label || o.text)).join(", ");
 else if (el.type === "file") value = [...el.files].map(f => f.name).join(", ");
 else if ("value" in el) value = el.value;
 else value = customValue(el);
-return {value, error: errorEls(els).map(textOf).filter(Boolean).join(" ")};
+const chosen = el.type === "radio" ? els.filter(e => e.checked).map(e => e.value) : [];
+if ([value, ...chosen].some(v => isSSN(v, postal))) return {private: true};
+return {value: el.localName === "select" ? C(value) : value, error: errorEls(els).map(textOf).filter(Boolean).join(" ")};
 }"""
 )
 
@@ -419,6 +559,10 @@ def _meta(page):
     return found, closed
 
 
+# nine bare digits in a postal code box are a ZIP+4, which the spec says not to treat as an SSN
+_POSTAL = re.compile(r"postal|\bzip|zip.?code", re.I)
+
+
 def read_fields(page, page_id):
     found, closed = _meta(page)
     fields = []
@@ -427,14 +571,18 @@ def read_fields(page, page_id):
             cls, reason = classify(
                 it["label"], name=it["name"], autocomplete=it["autocomplete"],
                 input_type=it["type"], pattern=it["pattern"], nearby=it["nearby"],
-                options=it["options"],
+                options=it["options"], also=it["also"], help_texts=it["explain"],
             )
-            value = None
-            if cls != Sensitivity.USER_ENTERS:
+            value, private = None, it["private"]
+            if cls != Sensitivity.USER_ENTERS and not private:
+                postal = bool(_POSTAL.search(f"{it['label']} {it['name']} {it['autocomplete']}"))
                 try:
-                    value = frame.locator(it["locator"]).evaluate_all(_VALUE)
+                    value = frame.locator(it["locator"]).evaluate_all(_VALUE, postal)
                 except PlaywrightError:
                     pass
+                private = bool(value and value.get("private"))
+            if private:
+                cls, reason, value = Sensitivity.USER_ENTERS, "value:ssn_shape", None
             fields.append(Field(
                 field_id=f"{page_id}_f{len(fields) + 1:02d}", page_id=page_id, frame_path=path,
                 autocomplete=it["autocomplete"], section=it["section"], section_index=it["section_index"],
@@ -532,46 +680,6 @@ class PageInfo(Strict):
     fingerprint: str
 
 
-# Visible text and accessible name are collected separately; they can disagree.
-_NAMES = r"""
-const seen = new Map();
-const gone = e => { if (!seen.has(e)) seen.set(e, hidden(e)); return seen.get(e); };
-const isInputButton = e => e.localName === "input";
-function shown(el) {
-  if (isInputButton(el)) return T(el.type === "image" ? el.alt : el.value);
-  let s = "";
-  (function rec(x) {
-    for (const c of x.childNodes) {
-      if (c.nodeType === 3) { if (!gone(x.nodeType === 1 ? x : x.host)) s += c.data; }
-      else if (c.nodeType === 1 && !/^(script|style)$/.test(c.localName)) { rec(c); s += " "; }
-    }
-    if (x.shadowRoot) rec(x.shadowRoot);
-  })(el);
-  return T(s);
-}
-function accName(el) {
-  const R = el.getRootNode();
-  const by = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean)
-    .map(i => R.getElementById(i)).filter(Boolean).map(e => textOf(e)).join(" ").trim();
-  if (by) return by;
-  const al = T(el.getAttribute("aria-label"));
-  if (al) return al;
-  if (isInputButton(el)) return shown(el);
-  let s = "";
-  (function rec(x) {
-    for (const c of x.childNodes) {
-      if (c.nodeType === 3) s += c.data;
-      else if (c.nodeType === 1 && !/^(script|style)$/.test(c.localName)) {
-        const cs = getComputedStyle(c);
-        if (cs.display === "none" || cs.visibility !== "visible" || c.getAttribute("aria-hidden") === "true") continue;
-        if (c.localName === "img") s += " " + c.alt; else { rec(c); s += " "; }
-      }
-    }
-  })(el);
-  return T(s) || T(el.getAttribute("title"));
-}
-"""
-
 # Page text, headings, alerts and controls of one frame. No field values are read.
 _PAGE = (
     "() => {" + _LIB + _NAMES + r"""
@@ -604,11 +712,24 @@ for (const e of all) {
 }
 // whole blocks in document order, so "Step <b>2</b> of 5" reads as one line
 const lines = [...blocks.keys()].map(b => T(shown(b))).filter(Boolean);
+for (let i = 0; i + 2 < lines.length; i++)  // an SSN split over three blocks
+  if ([3, 2, 4].every((n, k) => new RegExp("^[-. ]*\\d{" + n + "}[-. ]*$").test(lines[i + k])))
+    lines.splice(i, 3, "[number hidden]");
 
 const heads = vis("h1,h2,h3,h4,h5,h6,[role=heading]").filter(h => !inBanner(h));
 const h1 = heads.find(h => h.localName === "h1");
 const sub = heads.find(h => h.localName !== "h1");
-const progress = vis("progress[value],[role=progressbar][aria-valuenow],[aria-current=step]")[0];
+const indicators = vis("progress[value],[role=progressbar][aria-valuenow],[aria-current=step]");
+const progress = indicators[0];
+const bars = indicators.map(e => {  // [done, total]
+  if (e.localName === "progress") return [e.value, e.max];
+  if (e.hasAttribute("aria-valuenow"))
+    return [+e.getAttribute("aria-valuenow"), +(e.getAttribute("aria-valuemax") || 100)];
+  const item = e.closest("li") || e;
+  const all = [...item.parentElement.children].filter(c => c.localName === item.localName);
+  return all.length > 1 ? [all.indexOf(item) + 1, all.length] : [0, 1];
+});
+const valueTexts = indicators.map(e => T(e.getAttribute("aria-valuetext"))).filter(Boolean);
 
 const forms = [];
 const controls = vis("button,input[type=button],input[type=submit],input[type=reset],input[type=image],[role=button],a[href]")
@@ -633,6 +754,7 @@ return {
   lines, controls, alerts,
   h1: h1 ? textOf(h1) : "", heading: sub ? textOf(sub) : "",
   progress: progress ? T(shown(progress)) || "progress " + (progress.getAttribute("aria-valuenow") || progress.getAttribute("value") || "") : "",
+  bars, valueTexts,
   password: vis("input[type=password]").length > 0,
   captcha: vis("iframe[src*=captcha i],.g-recaptcha,.h-captcha,.cf-turnstile")
     .some(e => !up(e, n => n.matches(".grecaptcha-badge"))),
@@ -730,10 +852,17 @@ def read_page(page, page_id):
     raw = [(path, c) for path, d in data for c in d["controls"]]
     job = next((d["h1"] for _, d in data if d["h1"]), "")
     heading = next((d["heading"] for _, d in data if d["heading"]), job)
-    match = next((m for line in lines if (m := _STEP.search(line))), None)
+    # every "step N of M" counts: help text must not be able to hide the last step
+    steps = [m for line in lines + [t for _, d in data for t in d["valueTexts"]] for m in _STEP.finditer(line)]
+    pairs = [(int(m[1]), int(m[2])) for m in steps]
+    last = next((i for i, (n, m) in enumerate(pairs) if n >= m), None)
+    is_last = last is not None or any(n >= m > 0 for _, d in data for n, m in d["bars"])
+    conflict = not is_last and len(set(pairs)) > 1
+    chosen = 0 if last is None else last
+    match = steps[chosen] if steps else None
     progress = next((d["progress"] for _, d in data if d["progress"]), "")
     step_text = match[0] if match else progress
-    step, total = (int(match[1]), int(match[2])) if match else (None, None)
+    step, total = pairs[chosen] if pairs else (None, None)
 
     captcha = any(d["captcha"] for _, d in data) or any(
         _CAPTCHA_TEXT.search(t) for t in lines + [f.label for f in fields])
@@ -747,15 +876,18 @@ def read_page(page, page_id):
     elif re.search(r"\breview\b", f"{heading} {step_text}", re.I) or (
             not fields and has_submit and any(d["answers"] for _, d in data)):
         page_type = "review"
-    elif step_text or has_next:
+    elif step_text:
         page_type = "step"
-    elif fields and has_submit:
-        page_type = "single"
+    elif fields and (has_next or has_submit):
+        page_type = "single"  # no sign of steps, so a Next word here sends the form
+    elif has_next:
+        page_type = "step"
     else:
         page_type = "unknown"
 
-    roles = _roles(raw, page_type=page_type, has_fields=bool(fields),
-                   is_last_step=step is not None and step >= total)
+    roles = _roles(raw, page_type=page_type, has_fields=bool(fields), is_last_step=is_last)
+    if conflict:  # the page disagrees with itself about where we are
+        roles = ["uncertain" if r == "next" else r for r in roles]
     dialog = "captcha" if captcha else "cookie banner" if any(d["banner"] for _, d in data) else next(
         (d["modal"] for _, d in data if d["modal"]), "")
     # an error on a page with a user_enters field may repeat what the user typed

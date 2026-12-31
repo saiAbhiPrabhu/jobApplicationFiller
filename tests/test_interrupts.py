@@ -285,3 +285,14 @@ def test_close_removes_every_listener(browser):
     ctx.new_page()
     assert said == [] and it.take_events() == []
     ctx.close()
+
+
+def test_blob_and_image_button_on_a_confirmed_host_are_not_asked_about(make):
+    it, page, _, prompt = make()
+    fake_sites(page, {"http://jobs.example.com/": "<form><input><input type=image alt=Go width=40 height=20></form>"})
+    it.confirmed_domains.append("jobs.example.com")
+    page.goto("http://jobs.example.com/")
+    assert it.check_domain() is True
+    page.evaluate("location = URL.createObjectURL(new Blob(['<p>x'], {type: 'text/html'}))")
+    page.wait_for_url("blob:**")
+    assert it.check_domain() is True and prompt.asked == []

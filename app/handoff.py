@@ -12,6 +12,7 @@ from typing import Literal
 from playwright.sync_api import Error as PlaywrightError
 
 from app import announcer as messages
+from app.guard import Guard
 from app.prompts import Question
 from app.reader import FieldGone, find
 from app.verifier import user_enters_state
@@ -28,31 +29,9 @@ ALT_TAB = "Press Alt+Tab to reach the browser."
 FAILED = "The hand-over for a private field failed."
 GUARD_NOTICE = ("While you type, I turn off Enter and form submission in the browser. "
                 "When you have finished, press the Done hotkey, or come back here and choose Done.")
+UNGUARDED = ("I cannot turn off Enter safely on this page, so I did not move to the field. "
+             "Reload the page, or type it in the browser yourself.")
 RESTORE = "If you turned off typed characters, press NVDA+2 to turn them back on."
-
-# Listeners live only in this closure: no globals and no attributes. The only thing
-# looked at is whether a key is Enter; nothing is kept. Returns the remover.
-_GUARD = """els => {
-  const roots = new Set([window, ...els.map(e => e.getRootNode()).filter(r => r !== document)]);
-  const block = e => { e.preventDefault(); e.stopImmediatePropagation(); };
-  const enter = e => {
-    if (e.key !== "Enter") return;
-    const t = e.composedPath()[0];
-    if (t.localName === "input" && !["button", "submit", "reset", "image", "file"].includes(t.type)) block(e);
-  };
-  const keys = ["keydown", "keypress", "keyup"];
-  keys.forEach(k => window.addEventListener(k, enter, true));
-  roots.forEach(r => r.addEventListener("submit", block, true));
-  // form.submit() fires no event, so the method itself is swapped out
-  const proto = HTMLFormElement.prototype, original = proto.submit, off = () => {};
-  proto.submit = off;
-  return () => {
-    keys.forEach(k => window.removeEventListener(k, enter, true));
-    roots.forEach(r => r.removeEventListener("submit", block, true));
-    if (proto.submit === off) proto.submit = original;
-  };
-}"""
-
 
 class HandoffError(Exception):
     """Fixed text only: Playwright errors can contain field values."""
@@ -68,7 +47,8 @@ def private_entry(page, fields, *, domain, prompt, say, voice=None, switch, shou
     kind = kind_of(fields[0])
     optional = not any(f.required for f in fields)
     warned = failed = submitted = posted = navigated = False
-    removers, watched = [], [page.main_frame]
+    lock, watched = Guard(), [page.main_frame]
+    listening = False
     outcome = "not_confirmed"
 
     def on_navigation(frame):
@@ -101,16 +81,17 @@ def private_entry(page, fields, *, domain, prompt, say, voice=None, switch, shou
             return True
 
     def guard():
-        boxes = {}
-        for f in fields:
-            handle = find(page, f).element_handle(timeout=_MS)
-            boxes.setdefault(handle.owner_frame(), []).append(handle)
-        boxes.setdefault(page.main_frame, [])
-        watched.extend(boxes)
-        for frame, handles in boxes.items():
-            removers.append(frame.evaluate_handle(_GUARD, handles))
+        """False when a field's page has no early listener, as in a tab opened before install()."""
+        nonlocal listening
+        frames = [find(page, f).element_handle(timeout=_MS).owner_frame() for f in fields]
+        watched.extend(frames)
+        lock.arm(page.frames)
+        if not set(watched) <= lock.early:
+            return False
         page.on("framenavigated", on_navigation)
         page.on("request", on_request)
+        listening = True
+        return True
 
     def problem_text(bad):
         if len(fields) == 1:
@@ -134,8 +115,10 @@ def private_entry(page, fields, *, domain, prompt, say, voice=None, switch, shou
                 return "stopped"
         if len(fields) > 1:
             say(f"Your {kind} is split into {len(fields)} boxes.")
+        if not guard():  # before the field gets focus
+            say(UNGUARDED, urgent=True)
+            return "not_confirmed"
         say(GUARD_NOTICE)
-        guard()  # before the field gets focus
         target = 0
         while True:
             if should_stop():
@@ -177,24 +160,17 @@ def private_entry(page, fields, *, domain, prompt, say, voice=None, switch, shou
         failed = True
     finally:
         try:
-            if removers:
+            if listening:
                 try:
                     page.wait_for_timeout(200)  # delivers events queued while the user typed
                     # a request alone may be autosave or analytics; with the field gone it was a submit
                     submitted = navigated or (posted and gone())
                 except PlaywrightError:
                     submitted = navigated
-                for remover in removers:
-                    try:
-                        remover.evaluate("remove => remove()")
-                        remover.dispose()
-                    except PlaywrightError:
-                        pass  # that document is gone, and the guard with it
-                for event, handler in (("framenavigated", on_navigation), ("request", on_request)):
-                    try:
-                        page.remove_listener(event, handler)
-                    except KeyError:
-                        pass  # the guard failed before this listener was added
+            lock.release()
+            if listening:
+                page.remove_listener("framenavigated", on_navigation)
+                page.remove_listener("request", on_request)
             if warned:
                 say(RESTORE)
         finally:

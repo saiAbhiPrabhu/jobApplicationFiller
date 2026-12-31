@@ -282,3 +282,39 @@ def test_folder_name_and_delete_run(tmp_path):
 def test_a_review_page_without_the_number_is_saved(page, tmp_path):
     page.set_content("<h1>Review</h1><dl><dt>Name</dt><dd>Maya</dd><dt>Postal code</dt><dd>20001-1234</dd></dl>")
     assert receipt(tmp_path).capture_page(page, "p1", [], page_type="review")
+
+
+def test_three_number_boxes_are_masked(page, tmp_path):
+    page.set_content("".join(f"<input id=b{i} value='{part}'>" for i, part in enumerate(SSN.split("-"))))
+    shots = receipt(tmp_path).capture_page(page, "p1", [], page_type="step")
+    for i in range(3):
+        assert pixels(page, shots[0], box(page.locator(f"#b{i}"))) == [MAGENTA]
+
+
+def test_closed_shadow(page, tmp_path):
+    plain = "<div id=h><template shadowrootmode=closed><b>Our logo</b></template></div><p id=p>Hello</p>"
+    page.context.route("**/made-up*", lambda r: r.fulfill(content_type="text/html", body=page_body[0]))
+    r = receipt(tmp_path)
+    page_body = [plain]
+    page.goto("http://127.0.0.1:18815/made-up")
+    shots = r.capture_page(page, "p1", [], page_type="step")  # nothing private: host masked, rest shown
+    assert pixels(page, shots[0], box(page.locator("#h"))) == [MAGENTA]
+    assert MAGENTA not in pixels(page, shots[0], box(page.locator("#p")))
+    for i, body in enumerate([plain + "<input type=password>",
+                              "<div><template shadowrootmode=closed><input></template></div>",
+                              "<div><template shadowrootmode=closed><b style=position:fixed;top:99px>x</b>"
+                              "</template></div>",
+                              f"<iframe srcdoc='{plain}<input type=password>'></iframe>"]):
+        page_body[0] = body
+        page.goto(f"http://127.0.0.1:18815/made-up{i}")
+        page.wait_for_load_state()
+        assert r.capture_page(page, "p2", [], page_type="step") == [], i
+    assert "closed to the app" in r.save().read_text()
+
+
+def test_ordinary_page_with_sticky_and_animated_parts_gets_a_picture(page, tmp_path):
+    page.set_content("<style>@keyframes s{to{transform:rotate(1turn)}}i{display:block;width:9px;height:9px;"
+                     "animation:s 1s linear infinite}header{position:sticky;top:0}</style><header>Jobs</header>"
+                     "<i></i><input type=password><div style=height:2000px></div>"
+                     "<p style=position:fixed;bottom:0>Help</p>")
+    assert receipt(tmp_path).capture_page(page, "p1", [], page_type="step")

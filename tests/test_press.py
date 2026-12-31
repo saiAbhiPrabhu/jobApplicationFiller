@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import sync_playwright
 
-from app.filler import PressError, press, press_plain
+from app.filler import _SENDS, PressError, press, press_plain
 from app.policy import PolicyError, PolicyGate
-from app.reader import install, read_page
+from app.reader import cookie_choice, install, read_page
 from app.verifier import verify_advance, verify_submission
 from practice_forms.server import start_servers
 
@@ -279,3 +279,36 @@ def test_press_plain(page, srv):
         press(page, control(info, "Back"), gate=PolicyGate("run"), token=None, fingerprint=info.fingerprint)
     press_plain(page, control(info, "Back"))
     assert page.locator("#progress").inner_text() == "Step 1 of 5"
+
+
+@pytest.mark.parametrize("html", [
+    "<form><button id=t>Decline</button></form>",
+    "<form><input id=t type=image alt=Decline></form>",
+    "<form id=f></form><button id=t form=f>Decline</button>",
+    "<form><button><span id=t>Decline</span></button></form>",
+    "<form><label id=t for=b>Decline</label><button id=b>x</button></form>",
+    "<form><div id=t role=button><input type=submit value=Decline></div></form>",
+    "<form><button><span id=h></span></button></form><script>h.attachShadow({mode:'open'})"
+    ".innerHTML='<b id=t>Decline</b>'</script>",
+], ids=["button", "image", "form-attribute", "inside-button", "label", "wraps-button", "shadow"])
+def test_what_would_submit_is_recognised(page, html):
+    page.set_content(html)
+    assert page.locator("#t").evaluate(_SENDS)
+
+
+@pytest.mark.parametrize("button, pressed", [
+    ("<button type=button onclick='window.hit = 1'>Decline cookies</button>", None),
+    ("<button type=button onclick='this.form.requestSubmit()'>Decline cookies</button>", "tried_to_submit"),
+    ("<button>Decline cookies</button>", "would_submit"),
+], ids=["ordinary", "scripted-submit", "submit-button"])
+def test_cookie_buttons(page, button, pressed):
+    page.set_content(f"<form><div class=consent>We use cookies. {button}</div></form>"
+                     "<script>window.sent = 0; addEventListener('submit', e => { sent++; e.preventDefault() })</script>")
+    control = cookie_choice(page)
+    if pressed:
+        with pytest.raises(PressError, match=pressed):
+            press_plain(page, control)
+    else:
+        press_plain(page, control)
+        assert page.evaluate("window.hit") == 1
+    assert page.evaluate("window.sent") == 0

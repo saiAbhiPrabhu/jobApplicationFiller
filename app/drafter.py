@@ -365,15 +365,9 @@ def _picture(page, control) -> bytes:
             "height": box["y"] + y + box["height"] + 40 - top}
     shooter = object.__new__(receipt.Receipt)  # only its masking: no run folder, nothing written
     shooter._attr = f"data-jaf-{secrets.token_hex(4)}"
-    try:
-        for frame in page.frames:
-            frame.evaluate(_FILLED, shooter._attr)
-        # review=True: any SSN-shaped number on the page means no picture at all
-        return shooter._masked_shot(page, by_rule, True,
-                                    lambda **kw: page.screenshot(full_page=True, clip=clip, **kw))
-    finally:
-        for frame in page.frames:
-            frame.evaluate(receipt._UNMARK, shooter._attr)
+    # review=True: any SSN-shaped number on the page means no picture at all
+    return shooter._masked_shot(page, by_rule, True,
+                                lambda **kw: page.screenshot(full_page=True, clip=clip, **kw), extra=_FILLED)
 
 
 def label_control(page, field_or_control, *, adapter, prompt, say, spent, cap) -> LabelOutcome:

@@ -538,3 +538,49 @@ def test_review_probe_far_right_trap_and_custom_controls(page):
     fields, _ = read_fields(page, "p1")
     assert [(f.kind, f.is_empty, f.current_value) for f in fields] == [
         ("unknown", True, ""), ("combobox", True, ""), ("combobox", False, "Maryland")]
+
+
+@pytest.mark.parametrize("value", ["000 12 3456", "000.12.3456", "000\u201312\u20143456", "000123456"])
+def test_every_ssn_shape_in_a_value_makes_the_field_private(page, seen, value):
+    fields, _ = read(page, f"<label>Reference<input value='{value}'></label>")
+    assert fields[0].sensitivity == Sensitivity.USER_ENTERS and fields[0].current_value is None
+    assert not any(value in s or SSN in s for s in seen)
+
+
+def test_split_boxes_are_private(page, seen):
+    a, b, c = SSN.split("-")
+    fields, _ = read(page, f"<input value={a}><input value={b}><input value={c}>")
+    assert [f.sensitivity for f in fields] == [Sensitivity.USER_ENTERS] * 3
+
+
+def test_other_numbers_are_still_read(page):
+    values = ["5550100123", "98101-1234", "2026-12-30", "A1234567890"]
+    fields, _ = read(page, "".join(f"<label>Ref {i}<input value='{v}'></label>" for i, v in enumerate(values))
+                     + "<label>ZIP code<input value=981011234></label>")
+    assert [f.current_value for f in fields] == values + ["981011234"]
+
+
+def test_styled_and_scrolled_controls_are_still_read(page):
+    fields, _ = read(page, """
+      <style>.sr{position:absolute;clip:rect(1px,1px,1px,1px)} .z{position:absolute;z-index:-1;opacity:0}</style>
+      <fieldset><legend>Yes</legend><label><input type=radio name=r class=sr>One</label></fieldset>
+      <div><label for=c>Agree</label><input type=checkbox id=c class=z></div>
+      <div><label for=f>Resume</label><input type=file id=f style="filter:opacity(0)"></div>
+      <div style="width:200px;overflow:auto;white-space:nowrap"><span style="display:inline-block;width:3000px"></span>
+        <label>Side<input></label></div>
+      <label>Round<input style="clip-path:inset(0 round 4px)"></label>
+      <div style=height:3000px></div><label>Below<input></label>""")
+    assert labels(fields) == ["Yes", "Agree", "Resume", "Side", "Round", "Below"]
+
+
+def test_help_that_only_disclaims_does_not_block(page):
+    fields, _ = read(page, "<label>Referral<input aria-describedby=d></label>"
+                     "<p id=d>We will never ask for your Social Security number.</p>"
+                     "<label>Code<input aria-describedby=e></label><p id=e>We never ask twice, enter your SSN.</p>")
+    assert [f.sensitivity for f in fields] == [Sensitivity.NORMAL, Sensitivity.USER_ENTERS]
+
+
+def test_invalid_field_description_does_not_echo_the_value(page, seen):
+    fields, _ = read(page, "<label>Passport<input value=hunter2x aria-invalid=true aria-describedby=d></label>"
+                     "<p id=d>hunter2x is wrong</p>")
+    assert not any("hunter2x is" in s for s in seen)

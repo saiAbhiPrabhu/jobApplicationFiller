@@ -12,6 +12,7 @@ from datetime import date
 
 from playwright.sync_api import Error as PlaywrightError
 
+from app.guard import Guard
 from app.matcher import resolve_option
 from app.policy import PolicyError, classify_control
 from app.reader import FieldGone, find, find_control, find_option
@@ -19,6 +20,8 @@ from app.schemas import Sensitivity
 
 _MS = 800  # no single browser call may block longer
 _OPTIONS_LIMIT = 5.0
+_HOLD_MS = 300  # how long the submit guard stays on after the last action
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")  # typed, \r \n and \t are Enter and Tab keys
 
 
 class FillError(Exception):
@@ -61,7 +64,14 @@ def fill(page, field, value, *, gate, token, fingerprint, second_try=False, shou
         except (PlaywrightError, FieldGone):
             raise FillError("gone", fid) from None
 
-    _HANDLERS[field.kind](page, field, value, act, second_try)
+    guard = Guard()
+    try:
+        act(lambda: guard.arm(page.frames))
+        _HANDLERS[field.kind](page, field, value, act, second_try)
+    finally:
+        guard.release(page, _HOLD_MS)
+        if guard.blocked:  # outranks whatever else went wrong: the user has to be asked
+            raise FillError("tried_to_submit", fid) from None
 
 
 _ACTION = {"next": "advance", "submit": "submit", "uncertain": "submit", "start": "submit"}
@@ -105,13 +115,36 @@ def press(page, control, *, gate, token, fingerprint, answers=None, before_click
     _click_once(loc)
 
 
+# Would a click on el send a form: itself, a button or label around it, or a button inside it.
+_SENDS = """el => {
+  const sends = n => (n.localName === "button" || n.localName === "input")
+    && (n.type === "submit" || n.type === "image") && !!n.form;
+  for (let n = el; n; n = n.assignedSlot || n.parentElement || n.getRootNode().host)
+    if (sends(n) || (n.localName === "label" && n.control && sends(n.control))) return true;
+  const inside = r => [...r.children].some(c => sends(c) || inside(c) || !!c.shadowRoot && inside(c.shadowRoot));
+  return inside(el) || !!el.shadowRoot && inside(el.shadowRoot);
+}"""
+
+
 def press_plain(page, control, *, should_stop=lambda: False) -> None:
     """One click on a control that moves no form forward, such as Add another job."""
     # "uncertain" is classify_control's answer when neither text holds a Submit or Next word
     words = classify_control(control.visible_text, control.accessible_name, page_type="step")
     if control.role != "other" or words != "uncertain":
         raise PressError("not_forward")
-    _click_once(_ready(page, control, should_stop))
+    loc = _ready(page, control, should_stop)
+    guard = Guard()
+    try:
+        if loc.evaluate(_SENDS, timeout=_MS):
+            raise PressError("would_submit")
+        guard.arm(page.frames)
+        _click_once(loc)
+    except PlaywrightError:
+        raise PressError("gone") from None
+    finally:
+        guard.release(page, _HOLD_MS)
+        if guard.blocked:
+            raise PressError("tried_to_submit") from None
 
 
 def _type_text(loc, value, act, second_try, fid):
@@ -183,7 +216,7 @@ def _checkbox(page, field, value, act, second_try):
 
 
 def _combobox(page, field, value, act, second_try):
-    fid, value = field.field_id, str(value)
+    fid, value = field.field_id, _CONTROL_CHARS.sub(" ", str(value)).strip()
     loc = act(lambda: find(page, field))
     if act(lambda: loc.get_attribute("list", timeout=_MS)):  # datalist options cannot be clicked
         _type_text(loc, _option(field, value), act, True, fid)
@@ -197,7 +230,7 @@ def _combobox(page, field, value, act, second_try):
         act(lambda: loc.fill(value, timeout=_MS))
     else:
         act(lambda: loc.fill("", timeout=_MS))
-        act(lambda: loc.press_sequentially(value.replace("\n", " "), timeout=_MS))
+        act(lambda: loc.press_sequentially(value, timeout=_MS))
     end, seen = time.monotonic() + _OPTIONS_LIMIT, False
     while time.monotonic() < end:
         owned = act(lambda: loc.get_attribute("aria-controls", timeout=_MS)

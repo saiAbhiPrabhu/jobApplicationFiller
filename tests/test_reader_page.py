@@ -267,3 +267,20 @@ def test_ssn_hidden_and_no_errors_on_private_page(page):
     assert info.page_errors == [] and SSN not in info.model_dump_json()
     page.set_content(f"<p role=alert>{SSN} is wrong</p>")
     assert info_of(page).page_errors == ["[number hidden] is wrong"]
+
+
+@pytest.mark.parametrize("html,page_type,expected", [
+    ("<p>Step 2 of 3</p><label>N<input></label><button>Next</button>", "step", [("Next", "next")]),
+    ("<progress value=1 max=3></progress><label>N<input></label><button>Next</button>", "step", [("Next", "next")]),
+    ("<progress value=3 max=3></progress><label>N<input></label><button>Next</button>", "step", [("Next", "submit")]),
+    ("<p>Step 1 of 9</p><p>Step 2 of 3</p><label>N<input></label><button>Next</button>", "step",
+     [("Next", "uncertain")]),
+    ("<ol><li aria-current=step><a aria-current=step>One</a></li><li>Two</li></ol><label>N<input></label>"
+     "<button>Next</button>", "step", [("Next", "next")]),
+    ("<p>Step 1 of 2</p><style>b::after{content:' \\2192'}</style><button><b>Next</b> <img alt=''></button>",
+     "step", [("Next \u2192", "next")]),
+])
+def test_steps_and_generated_names(page, html, page_type, expected):
+    page.set_content(html)
+    info = info_of(page)
+    assert (info.page_type, roles(info)) == (page_type, expected)

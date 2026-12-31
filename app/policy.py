@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 import threading
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -25,6 +26,7 @@ _RULES = [
     (ENTERS, "one_time_code", r"one ?time|\botp\b|verification code|security code|auth(entication)? code|\b2fa\b|\bpin\b"),
     (ENTERS, "bank", r"bank account|bank details|routing number|\baba\b|account number|\biban\b|\bswift\b|sort code|direct deposit|credit card|card number|\bcvv\b"),
     (ENTERS, "government_id", r"passport|driver'?s? licen[sc]e|drivers? licen[sc]e|driving licen[sc]e|government id|national id|tax id|\bitin\b|\bein\b|identity card|id number"),
+    (ENTERS, "government_id", r"tax ?payer|\btins?\b|tax (identification|identifier|identity|file|registration|reference)|tax (number|no\b)|national (insurance|identification|identity|registration)|\bni (number|no\b)|\bnino\b|social insurance|\bsin\b|(identification|identity) (number|no\b|card)|aadhaar|\bpps (number|no\b)|codice fiscale"),
     (ENTERS, "ssn_pattern", r"\\d\{3\}-\\d\{2\}-\\d\{4\}|\[0-9\]\{3\}-\[0-9\]\{2\}-\[0-9\]\{4\}"),
     (DECIDES, "demographic", r"\brace\b|\bracial\b|ethnic|hispanic|latin[oax]\b|national origin|religio|marital status|\bgender\b|\bsex\b|pronoun|sexual orientation|transgender|disabilit|\bveterans?\b|military status"),
     (DECIDES, "criminal", r"criminal|convict|felony|misdemeanor|arrest"),
@@ -42,13 +44,31 @@ _PLAIN_LABEL = re.compile(
 )
 
 
+def _clean(s: str, filler: str = "") -> str:
+    """Fold look-alike forms and drop (or replace) zero-width and format characters."""
+    return "".join(filler if unicodedata.category(c) == "Cf" or c == "\u034f" or "\ufe00" <= c <= "\ufe0f" else c
+                   for c in unicodedata.normalize("NFKC", s))
+
+
+# A help sentence that only says the site does not ask. Anything less clear counts as asking.
+_DISCLAIMER = re.compile(
+    r"\s*(please note[:,]? |note[:,]? )?we (will )?(never|do not|don['’]t|won['’]t|will not) (ever )?"
+    r"(ask|request|collect|require|need)\b(?!.*\b(but|except|unless|until|however|enter|type|below|here)\b)", re.I)
+
+
+def _asks(text: str) -> str:
+    return " ".join(x for x in re.split(r"(?<=[.!?;])\s+", text) if not _DISCLAIMER.match(x))
+
+
 def _norm(s: str) -> str:
+    s = _clean(s)
     s = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)  # camelCase field names
     s = re.sub(r"[_\-.]+", " ", s.replace("’", "'").lower())
     return re.sub(r"\s+", " ", s).strip()
 
 
-def classify(label, *, name="", autocomplete="", input_type="", pattern="", nearby="", options=()):
+def classify(label, *, name="", autocomplete="", input_type="", pattern="", nearby="", options=(),
+             also=(), help_texts=()):
     """Return (class, reason). Strictest matching rule wins; unclear fields get a stricter class."""
     if input_type.lower() == "password":
         return ENTERS, "rule:password_input"
@@ -56,7 +76,7 @@ def classify(label, *, name="", autocomplete="", input_type="", pattern="", near
     if not _PLAIN_LABEL.fullmatch(own[0]):
         own.append(_norm(nearby))
     # the raw pattern keeps its punctuation, which _norm would destroy
-    texts = own + [_norm(o) for o in options] + [pattern.lower()]
+    texts = own + [_norm(o) for o in (*options, *also)] + [_norm(_asks(h)) for h in help_texts] + [pattern.lower()]
     best = (NORMAL, "rule:none")
     for text in texts:
         for cls, reason, rx in _RULES:
@@ -72,12 +92,14 @@ def raise_sensitivity(current: Sensitivity, suggested: Sensitivity) -> Sensitivi
     return suggested if _RANK[suggested] > _RANK[current] else current
 
 
-_SUBMIT = r"submit|apply|send application|finish|complete application|certify"
+_SUBMIT = (r"submit|apply|send (?:in )?(?:(?:my|your|the|this) )?(?:job )?application"
+           r"|finish|complete application|certify")
 _NEXT = r"next|continue|save and continue|proceed|review"
 
 
 def _has(words: str, *texts: str) -> bool:
-    return any(re.search(rf"\b(?:{words})\b", t, re.I) for t in texts)
+    # a zero-width character may sit inside a word or stand in for the space between two
+    return any(re.search(rf"\b(?:{words})\b", _clean(t, f), re.I) for t in texts for f in ("", " "))
 
 
 def classify_control(
@@ -114,7 +136,8 @@ class PolicyGate:
         self._lock = threading.Lock()
 
     def _hash(self, answers: dict) -> str:
-        data = json.dumps(sorted((str(k), str(v)) for k, v in answers.items()))
+        # the type is part of the answer: None, "None", True and "True" all differ
+        data = json.dumps(sorted((str(k), type(v).__name__, str(v)) for k, v in answers.items()))
         return hmac.new(self._key, data.encode(), hashlib.sha256).hexdigest()
 
     def _issue(self, action: Action, target, fingerprint, answers_hash=None) -> ApprovalToken:

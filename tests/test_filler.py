@@ -180,3 +180,37 @@ def test_second_method_for_select_combobox_datalist_and_file(page, tmp_path):
     do(page, resume, str(path))
     do(page, resume, str(path), second_try=True)
     assert page.evaluate("window.files") >= 2
+
+
+FORM = "<form onsubmit=\"window.sent = 1; return false\">{}</form>"
+
+
+@pytest.mark.parametrize("handler", [
+    "onchange='this.form.requestSubmit()'",
+    "onchange='setTimeout(() => this.form.submit(), 0)'",
+    "onfocusout='this.form.requestSubmit()'",
+    "onchange='setTimeout(() => this.form.requestSubmit(), 100)'",
+], ids=["requestSubmit", "timeout-0", "focusout", "timeout-100"])
+def test_a_field_that_submits_is_stopped_and_asked_about(page, handler):
+    [field] = read(page, FORM.format(f"<label>Name<input {handler}></label>"))
+    fails(page, field, "Maya", "tried_to_submit")
+    assert page.evaluate("window.sent") is None
+    page.evaluate("document.forms[0].requestSubmit()")  # the guard is gone afterwards
+    assert page.evaluate("window.sent") == 1
+
+
+def test_an_ordinary_select_fills_and_leaves_no_guard(page):
+    [field] = read(page, FORM.format("<label>Country<select onchange='window.changed = 1'>"
+                                     "<option>Pick<option>Canada</select></label>"))
+    do(page, field, "Canada")
+    assert page.evaluate("[document.querySelector('select').value, window.changed]") == ["Canada", 1]
+    assert page.evaluate("String(HTMLFormElement.prototype.submit)") == "function submit() { [native code] }"
+
+
+def test_no_control_character_is_typed(page):
+    [field] = read(page, "<label>City<input role=combobox aria-controls=x></label><ul id=x role=listbox>"
+                   "<li role=option onclick=\"document.querySelector('input').value = 'Oslo'\">Oslo</li></ul>"
+                   "<script>window.keys = []; addEventListener('keydown', e => keys.push(e.key), true)</script>")
+    do(page, field, "\tOslo\r\n")
+    assert not {"Enter", "Tab"} & set(page.evaluate("window.keys"))
+    assert page.locator("input").input_value() == "Oslo"
